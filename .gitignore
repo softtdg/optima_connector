@@ -1,0 +1,24 @@
+# Dependencies
+node_modules/
+
+# Build output
+frontend/dist/
+
+# Environment variables
+.env
+.env.*
+*.env
+
+# QuickBooks connector — contains your credentials and IDs
+qbs-app.qwc
+
+# Cached QB data
+backend/qb-data.json
+
+# Claude Code project files
+.claude/
+HOW-IT-WORKS.md
+
+# OS
+.DS_Store
+Thumbs.db

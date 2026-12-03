@@ -1,0 +1,7 @@
+2026-08-30 21:38:07.161: [DB] Connected → mongodb://localhost:27017 / DDG
+2026-08-30 21:38:07.197: Inventory: 0 | SOs: 0 | POs: 0
+2026-08-30 21:38:07.211: 
+2026-08-30 21:38:07.211: QuickBooks server running
+2026-08-30 21:38:07.211:   SOAP : http://localhost:3004/qbwc
+2026-08-30 21:38:07.211:   API  : http://localhost:3004/api/data
+2026-08-30 21:38:07.211: 

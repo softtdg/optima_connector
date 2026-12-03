@@ -1,0 +1,19 @@
+{
+  "name": "optima-backend",
+  "version": "1.0.0",
+  "description": "Optima Poland dashboard API",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node --watch server.js",
+    "import": "node scripts/import-files.js"
+  },
+  "dependencies": {
+    "cors": "^2.8.5",
+    "csv-parse": "^7.0.2",
+    "express": "^4.18.2",
+    "mongodb": "^6.21.0",
+    "xlsx": "^0.18.5",
+    "xml2js": "^0.6.2"
+  }
+}
