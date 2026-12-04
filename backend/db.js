@@ -92,7 +92,7 @@ async function saveAll({ inventory, assemblies = [], siteData = {}, salesOrders,
       // refreshed after every full sync and otherwise preserved like category/sites.
       // A file import may already know the currency, so an explicit value wins.
       costCurrency: (i.costCurrency != null && i.costCurrency !== '') ? s(i.costCurrency) : (existing?.costCurrency ?? null),
-      salesPrice:   n(i.salesPrice),
+      salesPrice:   i.salesPrice == null ? null : n(i.salesPrice),
       cost:         n(i.cost),
       avgCost:      n(i.avgCost),
       qtyOnHand:    n(i.qtyOnHand),
@@ -103,8 +103,11 @@ async function saveAll({ inventory, assemblies = [], siteData = {}, salesOrders,
       fileType:     FILE_TYPE,
       fileName:     SOURCE_FILE_LABEL,
       consumable:   i.consumable ?? null,
+      location:     i.location || null,
       ...(i.importedFrom ? { importedFrom: i.importedFrom } : {}),
-      sites:        hasSiteData ? (siteData[i.id] || []).filter(s => s.qty > 0) : (existing?.sites || [])
+      sites:        (hasSiteData ? (siteData[i.id] || []) : (existing?.sites || []))
+                      .filter(site => site.qty > 0)
+                      .map(site => ({ siteName: site.siteName, qty: site.qty, qbSiteRef: site.qbSiteRef ?? null }))
     });
   });
 
@@ -545,7 +548,7 @@ function enrichInventoryDoc(doc) {
   return {
     ...doc,
     TDGPN:          doc.name,
-    location:       buildLocationFromSites(doc.sites),
+    location:       doc.location || null,
     qty:            doc.qtyOnHand,
     unitPrice:      doc.cost,
     conversionRate: doc.reorderPoint
@@ -553,7 +556,7 @@ function enrichInventoryDoc(doc) {
 }
 
 async function backfillInventoryEnrichment() {
-  const items = await db.collection(INVENTORY_COLLECTION).find({}).project({ sites: 1, name: 1, qtyOnHand: 1, cost: 1, reorderPoint: 1 }).toArray();
+  const items = await db.collection(INVENTORY_COLLECTION).find({}).project({ name: 1, location: 1, qtyOnHand: 1, cost: 1, reorderPoint: 1 }).toArray();
   if (!items.length) return;
   const ops = items.map(item => {
     const { TDGPN, location, qty, unitPrice, conversionRate } = enrichInventoryDoc(item);

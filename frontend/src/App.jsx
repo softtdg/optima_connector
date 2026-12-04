@@ -547,7 +547,7 @@ function Sidebar({ view, onNavigate, counts, status, lastSync, importHour, impor
       <div className="brand">
         <img src={qbLogo} alt="" className="brand__logo" />
         <div className="brand__text">
-          <p className="brand__name">Optima Dashboard</p>
+          <p className="brand__name">Optima Connector</p>
           <p className="brand__sub">Poland</p>
         </div>
         <button type="button" className="icon-btn sidebar__close" aria-label="Close menu" onClick={onClose}>
@@ -719,7 +719,7 @@ export default function App() {
               <ListIcon size={20} />
             </button>
             <img src={qbLogo} alt="" className="topbar__logo" />
-            <span className="topbar__title">Optima Dashboard</span>
+            <span className="topbar__title">Optima Connector</span>
             <StatusBadge status={status} />
           </header>
 

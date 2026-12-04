@@ -108,6 +108,13 @@ function groupBy(rows, field) {
   return map;
 }
 
+function rackShelfLocation(rack, shelf) {
+  const rackValue = blankish(rack);
+  const shelfValue = blankish(shelf);
+  if (!rackValue || !shelfValue) return null;
+  return `${rackValue}-${shelfValue}`;
+}
+
 function categoryFromGroup(value) {
   const parts = clean(value).split('\\').map(s => s.trim()).filter(Boolean);
   const last = parts[parts.length - 1] || '';
@@ -163,7 +170,7 @@ function buildInventory(itemRows, resourceRows) {
       partNo: blankish(col(row, 'Reference Code')) || blankish(col(row, 'SKU')) || null,
       uom: blankish(col(row, 'UOM')) || (resources.length ? blankish(col(resources[0], 'U/M')) : null),
       category: blankish(col(row, 'Type')) || group || null,
-      salesPrice: 0,
+      salesPrice: null,
       cost: num(col(row, 'Price')),
       avgCost: num(col(row, 'Price-PLN')),
       costCurrency: blankish(col(row, 'Currency')) || null,
@@ -171,6 +178,7 @@ function buildInventory(itemRows, resourceRows) {
       qtyOnOrder: num(col(row, 'Orders')),
       qtyOnSO: num(col(row, 'Reservations')),
       reorderPoint: num(col(row, 'Stock Level')),
+      location: rackShelfLocation(col(row, 'RACK (Atrybut)'), col(row, 'SHELF (Atrybut)')),
       consumable: null,
       importedFrom: FILE_TAG,
     });
@@ -234,16 +242,16 @@ function buildSalesOrders(headerRows, lineRows) {
       shipDate: header ? toIsoDate(col(header, 'Reservation Date')) : toIsoDate(first(lineRowsForOrder, 'Reservation Date')),
       dueDate: toIsoDate(first(lineRowsForOrder, 'Due Date')),
       customer: customer || null,
-      activityNo: header ? blankish(col(header, 'Customer/Vendor Code')) || null : null,
+      activityNo: null,
       total,
       balanceRemaining: status === 'closed' ? 0 : total,
       printed: null,
       currency: (header && blankish(col(header, 'Currency'))) || first(lineRowsForOrder, 'Currency') || null,
-      memo: header ? [blankish(col(header, 'Warehouse')), blankish(col(header, 'City'))].filter(Boolean).join(' · ') || null : null,
-      poNumber: header ? blankish(col(header, 'Order no.')) || null : null,
+      memo: null,
+      poNumber: null,
       shipMethod: null,
       fob: null,
-      comments: header ? blankish(col(header, 'Category')) || null : null,
+      comments: null,
       lines,
       importedFrom: FILE_TAG,
     });
