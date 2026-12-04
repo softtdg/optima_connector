@@ -16,7 +16,7 @@ import {
   XIcon,
 } from '@phosphor-icons/react'
 import './App.css'
-import qbLogo from './assets/quickbooks-1.svg'
+import logo from './assets/logo.svg'
 import {
   Callout,
   ColGroup,
@@ -41,9 +41,37 @@ import { COMPACT_TABLE, fallbackWidth, fitColumns, useElementWidth } from './lay
 const API = '/api'
 
 // ── Formatting helpers ────────────────────────────────────────────────────────
-function money(n) {
-  if (n == null || Number.isNaN(n)) return <Nil />
-  return `$${n.toLocaleString('en-CA', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+// Amounts are shown in their own currency. Optima exports ISO codes (PLN, EUR, USD, CAD);
+// en-GB keeps every symbol unambiguous: €22,322.16, PLN 22,322.16, US$…, CA$…
+// An amount with no currency is shown as a plain number rather than guessing one.
+const PLAIN_NUMBER = new Intl.NumberFormat('en-GB', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+const moneyFormats = new Map()
+
+function moneyFormat(currency) {
+  const code = String(currency ?? '').trim()
+  if (!moneyFormats.has(code)) {
+    let fmt = PLAIN_NUMBER
+    if (code) {
+      try {
+        fmt = new Intl.NumberFormat('en-GB', { style: 'currency', currency: code })
+      } catch {
+        // Not an ISO code: keep the label the export gave
+        fmt = { format: n => `${PLAIN_NUMBER.format(n)} ${code}` }
+      }
+    }
+    moneyFormats.set(code, fmt)
+  }
+  return moneyFormats.get(code)
+}
+
+// Plain text, for title tooltips on cells too narrow for a large amount
+function moneyText(n, currency) {
+  if (n == null || Number.isNaN(n)) return undefined
+  return moneyFormat(currency).format(n)
+}
+
+function money(n, currency) {
+  return moneyText(n, currency) ?? <Nil />
 }
 
 function timeAgo(value) {
@@ -85,43 +113,57 @@ const hl = (value, ctx) => (value === '' || value == null ? <Nil /> : <Highlight
 const orEmpty = v => (v === '' || v == null ? <Nil /> : v)
 
 // ── Data hook ─────────────────────────────────────────────────────────────────
-function usePagedData(endpoint, defaultExtra = {}) {
-  const [data,       setData]       = useState([])
-  const [meta,       setMeta]       = useState({ total: 0, page: 1, pages: 1, limit: 50 })
-  const [search,     setSearch]     = useState('')
+// One paged, searchable, sortable list. `version` is anything that changes when the
+// data behind the list changes (the last import time): a new value refetches the page.
+const EMPTY_PAGE = { key: null, data: [], meta: { total: 0, page: 1, pages: 1, limit: 50 } }
+
+function usePagedData(endpoint, { initialFilters = {}, version = null } = {}) {
+  const [search,     setSearch]     = useState('')   // what is typed in the search box
+  const [query,      setQuery]      = useState('')   // the search the rows on screen are for
   const [page,       setPage]       = useState(1)
   const [sortField,  setSortField]  = useState('')
   const [sortDir,    setSortDir]    = useState('asc')
-  const [extra,      setExtra]      = useState(defaultExtra)
-  const [loading,    setLoading]    = useState(false)
+  const [extra,      setExtra]      = useState(initialFilters)
   const [refreshKey, setRefreshKey] = useState(0)
-  const debounce = useRef(null)
+  const [result,     setResult]     = useState(EMPTY_PAGE)
 
-  const load = useCallback(async (p, q, sf, sd, ex) => {
-    setLoading(true)
-    try {
-      const params = new URLSearchParams({ page: p, limit: 50 })
-      if (q)  params.set('q', q)
-      if (sf) { params.set('sort', sf); params.set('dir', sd) }
-      Object.entries(ex || {}).forEach(([k, v]) => { if (v) params.set(k, v) })
-      const res = await fetch(`${API}/${endpoint}?${params}`)
-      const json = await res.json()
-      setData(json.data || [])
-      setMeta({ total: json.total, page: json.page, pages: json.pages, limit: json.limit })
-    } catch { /* ignore */ }
-    setLoading(false)
-  }, [endpoint])
+  const params = new URLSearchParams({ page, limit: 50 })
+  if (query) params.set('q', query)
+  if (sortField) { params.set('sort', sortField); params.set('dir', sortDir) }
+  Object.entries(extra).forEach(([k, v]) => { if (v) params.set(k, v) })
+  const url = `${API}/${endpoint}?${params}`
+  // The same URL is fetched again after Refresh or a new import
+  const key = `${url}#${refreshKey}#${version ?? ''}`
+  const loading = result.key !== key
 
-  useEffect(() => { load(page, search, sortField, sortDir, extra) }, [page, sortField, sortDir, extra, load, refreshKey])
+  useEffect(() => {
+    // Aborting the previous request means a slow, outdated response can never
+    // overwrite the rows for what is being asked for now
+    const ctrl = new AbortController()
+    fetch(url, { signal: ctrl.signal })
+      .then(res => (res.ok ? res.json() : Promise.reject(new Error(`HTTP ${res.status}`))))
+      .then(json => setResult({
+        key,
+        data: json.data || [],
+        meta: { total: json.total ?? 0, page: json.page ?? 1, pages: json.pages ?? 1, limit: json.limit ?? 50 },
+      }))
+      // A failed request keeps the rows already shown; the backend notice says why
+      .catch(err => { if (err.name !== 'AbortError') setResult(prev => ({ ...prev, key })) })
+    return () => ctrl.abort()
+  }, [url, key])
+
+  // Search as you type, but only send the request once typing pauses
+  useEffect(() => {
+    const id = setTimeout(() => setQuery(search), 350)
+    return () => clearTimeout(id)
+  }, [search])
 
   function onSearch(q) {
     setSearch(q)
     setPage(1)
-    clearTimeout(debounce.current)
-    debounce.current = setTimeout(() => load(1, q, sortField, sortDir, extra), 350)
   }
 
-  function onPage(p) { setPage(p); load(p, search, sortField, sortDir, extra) }
+  function onPage(p) { setPage(p) }
 
   function onSort(field) {
     if (field === sortField) setSortDir(d => d === 'asc' ? 'desc' : 'asc')
@@ -136,7 +178,7 @@ function usePagedData(endpoint, defaultExtra = {}) {
 
   const reload = useCallback(() => setRefreshKey(k => k + 1), [])
 
-  return { data, meta, search, loading, onSearch, onPage, reload, sortField, sortDir, onSort, extra, setFilter }
+  return { data: result.data, meta: result.meta, search, query, loading, onSearch, onPage, reload, sortField, sortDir, onSort, extra, setFilter }
 }
 
 // ── Table columns ─────────────────────────────────────────────────────────────
@@ -165,8 +207,9 @@ const INVENTORY_COLUMNS = [
   { key: 'category',     label: 'Category',    sort: 'category',     rank: 10, width: 100, render: i => orEmpty(i.category), title: i => i.category },
   { key: 'description',  label: 'Description', sort: 'description',  rank: 9,  flex: true, min: 130, render: (i, ctx) => hl(i.description, ctx), title: i => i.description },
   { key: 'partNo',       label: 'Part #',      sort: 'partNo',       rank: 3,  width: 100, className: 'mono', render: (i, ctx) => hl(i.partNo, ctx), title: i => i.partNo },
+  // The exports carry no currency for sales prices, so none is shown
   { key: 'salesPrice',   label: 'Sales Price', sort: 'salesPrice',   rank: 8,  width: 96,  align: 'right', render: i => money(i.salesPrice) },
-  { key: 'cost',         label: 'Cost',        sort: 'cost',         rank: 7,  width: 88,  align: 'right', render: i => money(i.cost) },
+  { key: 'cost',         label: 'Cost',        sort: 'cost',         rank: 7,  width: 112, align: 'right', render: i => money(i.cost, i.costCurrency), title: i => moneyText(i.cost, i.costCurrency) },
   { key: 'qtyOnHand',    label: 'Qty On Hand', sort: 'qtyOnHand',    rank: 2,  width: 108, align: 'right', render: i => <QtyPill item={i} /> },
   { key: 'qtyOnSO',      label: 'On SO',       sort: 'qtyOnSO',      rank: 4,  width: 76,  align: 'right', render: i => i.qtyOnSO },
   { key: 'qtyOnOrder',   label: 'On PO',       sort: 'qtyOnOrder',   rank: 5,  width: 76,  align: 'right', render: i => i.qtyOnOrder },
@@ -188,8 +231,8 @@ const SALES_COLUMNS = [
   { key: 'fob',        label: 'FOB',       sort: 'fob',              rank: 13, width: 72,  render: o => orEmpty(o.fob), title: o => o.fob },
   { key: 'printed',    label: 'Printed',   sort: 'printed',          rank: 14, width: 76,  render: o => orEmpty(o.printed) },
   { key: 'lines',      label: 'Lines',                               rank: 10, width: 60,  align: 'right', render: o => o.lines?.length ?? 0 },
-  { key: 'total',      label: 'Total',     sort: 'total',            rank: 3,  width: 104, align: 'right', className: 'cell-strong', render: o => money(o.total) },
-  { key: 'balance',    label: 'Balance',   sort: 'balanceRemaining', rank: 5,  width: 104, align: 'right', className: 'cell-strong', render: o => money(o.openBalance ?? o.total) },
+  { key: 'total',      label: 'Total',     sort: 'total',            rank: 3,  width: 128, align: 'right', className: 'cell-strong', render: o => money(o.total, o.currency), title: o => moneyText(o.total, o.currency) },
+  { key: 'balance',    label: 'Balance',   sort: 'balanceRemaining', rank: 5,  width: 128, align: 'right', className: 'cell-strong', render: o => money(o.openBalance ?? o.total, o.currency), title: o => moneyText(o.openBalance ?? o.total, o.currency) },
 ]
 
 // Also used for TDG purchase orders: same document shape, same columns
@@ -203,10 +246,16 @@ const PURCHASE_COLUMNS = [
   { key: 'terms',    label: 'Terms',    sort: 'terms',       rank: 8,  width: 88,  render: o => orEmpty(o.terms), title: o => o.terms },
   { key: 'shipTo',   label: 'Ship To',  sort: 'shipToAddr2', rank: 9,  width: 140, render: o => orEmpty(o.shipToAddr2), title: o => o.shipToAddr2 },
   { key: 'lines',    label: 'Lines',                         rank: 7,  width: 60,  align: 'right', render: o => o.lines?.length ?? 0 },
-  { key: 'total',    label: 'Total',    sort: 'total',       rank: 3,  width: 104, align: 'right', className: 'cell-strong', render: o => money(o.total) },
+  { key: 'total',    label: 'Total',    sort: 'total',       rank: 3,  width: 128, align: 'right', className: 'cell-strong', render: o => money(o.total, o.currency), title: o => moneyText(o.total, o.currency) },
 ]
 
 const backorderedClass = l => (l.backordered > 0 ? 'text-alert' : '')
+
+// Line rows carry their order's currency (added where the lines are rendered)
+const lineMoney = key => ({
+  render: l => money(l[key], l.currency),
+  title: l => moneyText(l[key], l.currency),
+})
 
 const SALES_LINE_COLUMNS = [
   { key: 'tdgItemNo',   label: 'SKU', width: 112, className: 'mono cell-strong', render: (l, ctx) => hl(l.tdgItemNo, ctx), title: l => l.tdgItemNo },
@@ -218,8 +267,8 @@ const SALES_LINE_COLUMNS = [
   { key: 'qty',         label: 'Qty',          width: 56,  align: 'right', render: l => l.qty },
   { key: 'invoiced',    label: 'Invoiced',     width: 76,  align: 'right', render: l => l.invoiced ?? 0 },
   { key: 'backordered', label: 'Backordered',  width: 100, align: 'right', cellClass: backorderedClass, render: l => l.backordered ?? 0 },
-  { key: 'rate',        label: 'Rate',         width: 88,  align: 'right', render: l => money(l.rate) },
-  { key: 'amount',      label: 'Amount',       width: 100, align: 'right', className: 'cell-strong', render: l => money(l.amount) },
+  { key: 'rate',        label: 'Rate',         width: 112, align: 'right', ...lineMoney('rate') },
+  { key: 'amount',      label: 'Amount',       width: 128, align: 'right', className: 'cell-strong', ...lineMoney('amount') },
 ]
 
 const PURCHASE_LINE_COLUMNS = [
@@ -230,8 +279,8 @@ const PURCHASE_LINE_COLUMNS = [
   { key: 'qty',         label: 'Qty',         width: 56,  align: 'right', render: l => l.qty },
   { key: 'received',    label: 'Received',    width: 80,  align: 'right', render: l => l.received ?? 0 },
   { key: 'backordered', label: 'Backordered', width: 100, align: 'right', cellClass: backorderedClass, render: l => l.backordered ?? 0 },
-  { key: 'rate',        label: 'Rate',        width: 88,  align: 'right', render: l => money(l.rate) },
-  { key: 'amount',      label: 'Amount',      width: 100, align: 'right', className: 'cell-strong', render: l => money(l.amount) },
+  { key: 'rate',        label: 'Rate',        width: 112, align: 'right', ...lineMoney('rate') },
+  { key: 'amount',      label: 'Amount',      width: 128, align: 'right', className: 'cell-strong', ...lineMoney('amount') },
 ]
 
 // Hidden columns rendered as label/value pairs for the detail panel
@@ -248,19 +297,11 @@ function ExpandAllButton({ allExpanded, onClick }) {
 
 // ── Inventory page ────────────────────────────────────────────────────────────
 function InventoryPage({ totalCount, lastSync, notices, onRefresh }) {
-  const { data: items, meta, search, loading, onSearch, onPage, reload, sortField, sortDir, onSort } = usePagedData('inventory')
+  // Passing lastSync as the version reloads the table when an import completes
+  const { data: items, meta, search, query, loading, onSearch, onPage, reload, sortField, sortDir, onSort } = usePagedData('inventory', { version: lastSync })
   const [expanded, setExpanded] = useState(new Set())
   const scrollRef = useRef(null)
   const tableWidth = useElementWidth(scrollRef) || fallbackWidth()
-
-  // Reload inventory table when a sync completes (lastSync changes)
-  const lastSyncRef = useRef(lastSync)
-  useEffect(() => {
-    if (lastSyncRef.current !== lastSync) {
-      lastSyncRef.current = lastSync
-      reload()
-    }
-  }, [lastSync, reload])
 
   function toggle(id) {
     setExpanded(prev => { const n = new Set(prev); n.has(id) ? n.delete(id) : n.add(id); return n })
@@ -272,7 +313,7 @@ function InventoryPage({ totalCount, lastSync, notices, onRefresh }) {
   }
 
   const sort = { field: sortField, dir: sortDir, onSort }
-  const ctx = { q: search }
+  const ctx = { q: query }
   const { visible, hidden } = fitColumns(INVENTORY_COLUMNS, tableWidth - EXPAND_W)
   const colCount = visible.length + 1
 
@@ -289,7 +330,7 @@ function InventoryPage({ totalCount, lastSync, notices, onRefresh }) {
     <div className="page">
       <PageHeader
         title="Inventory"
-        meta={search ? plural(meta.total, 'match', 'matches') : plural(meta.total, 'item', 'items')}
+        meta={query ? plural(meta.total, 'match', 'matches') : plural(meta.total, 'item', 'items')}
         loading={loading}
         search={
           <SearchField
@@ -391,25 +432,19 @@ function OrdersPage({ subTab, notices, onRefresh, lastSync }) {
   const scrollRef = useRef(null)
   const tableWidth = useElementWidth(scrollRef) || fallbackWidth()
 
-  const soHook = usePagedData('sales-orders', { status: 'open' })
-  const poHook = usePagedData('purchase-orders', { status: 'open' })
+  // Passing lastSync as the version reloads both lists when an import completes
+  const soHook = usePagedData('sales-orders', { initialFilters: { status: 'open' }, version: lastSync })
+  const poHook = usePagedData('purchase-orders', { initialFilters: { status: 'open' }, version: lastSync })
 
   const isSales = subTab === 'sales'
   const hook = isSales ? soHook : poHook
-  const lastSyncRef = useRef(lastSync)
-  useEffect(() => {
-    if (lastSyncRef.current === lastSync) return
-    lastSyncRef.current = lastSync
-    soHook.reload()
-    poHook.reload()
-  }, [lastSync, soHook.reload, poHook.reload])
   const title   = ORDER_TITLES[subTab]
   const placeholder = isSales
     ? 'Search by order #, customer, fixture, item, or cust item #'
     : 'Search by order #, vendor, item, or mfgr part #'
   const statusFilter = hook.extra.status || 'all'
   const sort = { field: hook.sortField, dir: hook.sortDir, onSort: hook.onSort }
-  const ctx = { q: hook.search }
+  const ctx = { q: hook.query }
 
   const { visible, hidden } = fitColumns(isSales ? SALES_COLUMNS : PURCHASE_COLUMNS, tableWidth - EXPAND_W)
   const colCount = visible.length + 1
@@ -436,7 +471,7 @@ function OrdersPage({ subTab, notices, onRefresh, lastSync }) {
   }
 
   const total = hook.meta.total
-  const headerMeta = hook.search
+  const headerMeta = hook.query
     ? plural(total, 'match', 'matches')
     : statusFilter === 'all'
       ? plural(total, 'order', 'orders')
@@ -478,8 +513,8 @@ function OrdersPage({ subTab, notices, onRefresh, lastSync }) {
                 <EmptyRow
                   cols={colCount}
                   icon={isSales ? ReceiptIcon : TruckIcon}
-                  title={hook.search ? 'No matching orders' : `No ${statusFilter === 'all' ? '' : `${statusFilter} `}${title.toLowerCase()}`}
-                  text={hook.search ? 'Try a different order number, name or item.' : 'Nothing in the database for this filter.'}
+                  title={hook.query ? 'No matching orders' : `No ${statusFilter === 'all' ? '' : `${statusFilter} `}${title.toLowerCase()}`}
+                  text={hook.query ? 'Try a different order number, name or item.' : 'Nothing in the database for this filter.'}
                 />
               )
             ) : hook.data.map(order => {
@@ -505,7 +540,7 @@ function OrdersPage({ subTab, notices, onRefresh, lastSync }) {
                             <p className="detail__empty">No line items</p>
                           ) : (
                             <LineItems
-                              rows={order.lines}
+                              rows={order.lines.map(l => ({ ...l, currency: order.currency }))}
                               columns={lineColumns}
                               width={detailWidth}
                               titleKey="item"
@@ -545,7 +580,7 @@ function Sidebar({ view, onNavigate, counts, status, lastSync, importHour, impor
   return (
     <aside className="sidebar" id="sidebar">
       <div className="brand">
-        <img src={qbLogo} alt="" className="brand__logo" />
+        <img src={logo} alt="" className="brand__logo" />
         <div className="brand__text">
           <p className="brand__name">Optima Connector</p>
           <p className="brand__sub">Poland</p>
@@ -623,16 +658,13 @@ export default function App() {
   const [navOpen, setNavOpen] = useState(false)
   const [dark,    setDark]    = useState(() => effectiveTheme() === 'dark')
 
-  const fetchMeta = useCallback(async () => {
-    try {
-      const res = await fetch(`${API}/data`)
-      if (!res.ok) throw new Error()
-      setMeta(await res.json())
-      setError(null)
-    } catch {
-      setError('Is server.js running on port 3005?')
-    }
-  }, [])
+  // State is only set once the response arrives, so polling from an effect is safe
+  const fetchMeta = useCallback(() =>
+    fetch(`${API}/data`)
+      .then(res => (res.ok ? res.json() : Promise.reject(new Error(`HTTP ${res.status}`))))
+      .then(json => { setMeta(json); setError(null) })
+      .catch(() => setError('Is server.js running on port 3005?'))
+  , [])
 
   useEffect(() => {
     fetchMeta()
@@ -718,7 +750,7 @@ export default function App() {
             >
               <ListIcon size={20} />
             </button>
-            <img src={qbLogo} alt="" className="topbar__logo" />
+            <img src={logo} alt="" className="topbar__logo" />
             <span className="topbar__title">Optima Connector</span>
             <StatusBadge status={status} />
           </header>

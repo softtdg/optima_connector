@@ -56,7 +56,8 @@ app.get('/api/inventory/export', async (_req, res) => {
     const headers = [
       'Item Name', 'Description', 'Part #', 'UOM', 'Category', 'Location',
       'Qty On Hand', 'Qty On Order', 'Qty On SO', 'Reorder Point',
-      'Sales Price', 'Cost', 'Cost Currency (from most recent PO)', 'Avg Cost', 'Consumable', 'Filename'
+      // avgCost holds Optima's Price-PLN (the cost converted to PLN), not an average cost
+      'Sales Price', 'Cost', 'Cost Currency (from most recent PO)', 'Cost (PLN)', 'Consumable', 'Filename'
     ];
     const rows = items.map(i => [
       i.name, i.description, i.partNo, i.uom, i.category, i.location,

@@ -172,6 +172,9 @@ function buildInventory(itemRows, resourceRows) {
       category: blankish(col(row, 'Type')) || group || null,
       salesPrice: null,
       cost: num(col(row, 'Price')),
+      // Optima's Price-PLN: the cost converted to PLN, not an average cost.
+      // Kept in avgCost so the stored document shape does not change; the CSV
+      // export labels it "Cost (PLN)".
       avgCost: num(col(row, 'Price-PLN')),
       costCurrency: blankish(col(row, 'Currency')) || null,
       qtyOnHand: num(col(row, 'Quantity')),
