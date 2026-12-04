@@ -144,7 +144,9 @@
 .sync-modes:disabled .sync-mode { cursor: not-allowed; opacity: 0.55; }
 .sync-modes:disabled .sync-mode:hover { background: transparent; }
 
-.theme-toggle { align-self: flex-start; }
+/* Theme and language switches share the bottom row */
+.sidebar__prefs { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.sidebar__prefs .segmented__btn { padding: 0 9px; }
 
 /* ── Page ──────────────────────────────────────────────────────────────────── */
 .page { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow-x: hidden; overflow-y: auto; }
@@ -603,6 +605,8 @@ th:hover .th-filter,
 .filter-menu__option--all { margin-bottom: 2px; border-bottom: 1px solid var(--border-subtle); border-radius: var(--radius-sm) var(--radius-sm) 0 0; font-weight: 500; }
 .filter-menu__value { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .filter-menu__option.is-blank .filter-menu__value { color: var(--text-3); font-style: italic; }
+/* Optima's own value after a translated word, e.g. "rolka ROLL" */
+.filter-menu__orig { margin-left: 6px; color: var(--text-3); font-size: 11.5px; }
 .filter-menu__count { flex-shrink: 0; color: var(--text-3); font-size: 12px; font-variant-numeric: tabular-nums; }
 .filter-menu__note { display: flex; align-items: center; gap: 6px; margin: 0; color: var(--text-3); font-size: 12px; line-height: 1.4; }
 .filter-menu__note--error { color: var(--danger-text); }

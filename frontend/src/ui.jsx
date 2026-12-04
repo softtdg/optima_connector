@@ -1,9 +1,10 @@
 // Shared UI building blocks for the dashboard. Presentation only: the one fetch here
 // (a filter's value list) goes through the loadValues function the page passes in.
+// Text goes through useI18n().t: each string is English, with its Polish in i18n.js.
 import { useEffect, useId, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { cellClass, totalWidth } from './layout'
-import { valueLabel } from './filters'
+import { WORD_KINDS, useI18n } from './i18n'
 import {
   ArrowsClockwiseIcon,
   CaretDoubleLeftIcon,
@@ -40,16 +41,18 @@ const SYNC_STATUS = {
 }
 
 export function StatusBadge({ status }) {
+  const { t } = useI18n()
   const { label, tone } = SYNC_STATUS[status] || { label: status, tone: 'neutral' }
   return (
     <span className={`badge badge--${tone}`}>
       {status === 'syncing' ? <Spinner size={12} /> : <span className="badge__dot" />}
-      {label}
+      {t(label)}
     </span>
   )
 }
 
 export function Callout({ tone = 'info', icon: Icon, title, children, action, footer, onDismiss }) {
+  const { t } = useI18n()
   return (
     <section className={`callout callout--${tone}`} role={tone === 'danger' ? 'alert' : 'status'}>
       <div className="callout__head">
@@ -60,7 +63,7 @@ export function Callout({ tone = 'info', icon: Icon, title, children, action, fo
         </div>
         {action}
         {onDismiss && (
-          <button type="button" className="icon-btn icon-btn--sm" aria-label="Dismiss" onClick={onDismiss}>
+          <button type="button" className="icon-btn icon-btn--sm" aria-label={t('Dismiss')} onClick={onDismiss}>
             <XIcon size={14} />
           </button>
         )}
@@ -78,6 +81,7 @@ export function Notices({ items }) {
 
 // Title row (title, count, actions) with an optional full-width search row underneath
 export function PageHeader({ title, meta, loading, actions, search }) {
+  const { t } = useI18n()
   return (
     <header className="page-header">
       <div className="page-header__row">
@@ -88,7 +92,7 @@ export function PageHeader({ title, meta, loading, actions, search }) {
         {actions && <div className="page-header__actions">{actions}</div>}
       </div>
       {search}
-      {loading && <div className="loading-bar" role="progressbar" aria-label="Loading" />}
+      {loading && <div className="loading-bar" role="progressbar" aria-label={t('Loading')} />}
     </header>
   )
 }
@@ -98,7 +102,8 @@ function isTypingTarget(el) {
 }
 
 // Search input with a "/" shortcut to focus it and Escape to clear it
-export function SearchField({ value, onChange, placeholder, title, label = 'Search' }) {
+export function SearchField({ value, onChange, placeholder, title, label }) {
+  const { t } = useI18n()
   const inputRef = useRef(null)
 
   useEffect(() => {
@@ -123,19 +128,19 @@ export function SearchField({ value, onChange, placeholder, title, label = 'Sear
         onKeyDown={e => { if (e.key === 'Escape' && value) { e.preventDefault(); onChange('') } }}
         placeholder={placeholder}
         title={title || placeholder}
-        aria-label={title || placeholder || label}
+        aria-label={title || placeholder || label || t('Search')}
       />
       {value ? (
         <button
           type="button"
           className="icon-btn search__clear"
-          aria-label="Clear search"
+          aria-label={t('Clear search')}
           onClick={() => { onChange(''); inputRef.current?.focus() }}
         >
           <XIcon size={16} />
         </button>
       ) : (
-        <span className="search__hint" aria-hidden="true">Press <kbd>/</kbd> to search</span>
+        <span className="search__hint" aria-hidden="true">{t('Press')} <kbd>/</kbd> {t('to search')}</span>
       )}
     </div>
   )
@@ -150,6 +155,8 @@ export function Segmented({ label, value, options, onChange }) {
           type="button"
           className={`segmented__btn${value === o.value ? ' is-active' : ''}`}
           aria-pressed={value === o.value}
+          title={o.title}
+          lang={o.lang}
           onClick={() => onChange(o.value)}
         >
           {o.label}
@@ -160,8 +167,9 @@ export function Segmented({ label, value, options, onChange }) {
 }
 
 export function RefreshButton({ onClick }) {
+  const { t } = useI18n()
   return (
-    <button type="button" className="icon-btn icon-btn--bordered" aria-label="Refresh" title="Refresh" onClick={onClick}>
+    <button type="button" className="icon-btn icon-btn--bordered" aria-label={t('Refresh')} title={t('Refresh')} onClick={onClick}>
       <ArrowsClockwiseIcon size={16} />
     </button>
   )
@@ -181,14 +189,15 @@ function SortButton({ field, sort, children }) {
 
 // The funnel at the right of a column header that opens its filter menu
 function FilterTrigger({ label, active, open, onOpen }) {
+  const { t } = useI18n()
   return (
     <button
       type="button"
       className={`th-filter${active ? ' is-active' : ''}${open ? ' is-open' : ''}`}
-      aria-label={`Filter ${label}${active ? ' (filtered)' : ''}`}
+      aria-label={t(active ? 'Filter {label} (filtered)' : 'Filter {label}', { label })}
       aria-haspopup="dialog"
       aria-expanded={open}
-      title={active ? `${label} is filtered` : `Filter ${label}`}
+      title={t(active ? '{label} is filtered' : 'Filter {label}', { label })}
       onClick={e => { e.stopPropagation(); onOpen(e.currentTarget) }}
     >
       <FunnelSimpleIcon size={13} weight={active ? 'fill' : 'bold'} />
@@ -238,9 +247,11 @@ const SORT_WORDS = {
 }
 
 // Excel-style filter menu for one column, opened under the button that was clicked.
-// field = { key, label, type: 'text' | 'number' | 'date' | 'count', sort? }
+// field = { key, label, type: 'text' | 'number' | 'date' | 'count', sort?, kind? }
+// kind (see i18n.js) says how values are shown, e.g. 'uom' shows ROLL as "rolka" in Polish.
 // sortDir is this column's current sort ('asc' | 'desc' | null). onApply(null) clears.
 export function FilterMenu({ anchor, field, value, sortDir, loadValues, onApply, onSort, onClose }) {
+  const { t } = useI18n()
   const ref = useRef(null)
 
   // Close on a click elsewhere, Escape, or when the page scrolls the anchor away
@@ -285,7 +296,7 @@ export function FilterMenu({ anchor, field, value, sortDir, loadValues, onApply,
       ref={ref}
       className="filter-menu"
       role="dialog"
-      aria-label={`Filter ${field.label}`}
+      aria-label={t('Filter {label}', { label: field.label })}
       style={{ left, top, maxHeight, width: MENU_WIDTH }}
     >
       {field.sort && sortWords && (
@@ -299,7 +310,7 @@ export function FilterMenu({ anchor, field, value, sortDir, loadValues, onApply,
               onClick={() => { onSort(dir); anchor.focus() }}
             >
               {dir === 'asc' ? <SortAscendingIcon size={16} /> : <SortDescendingIcon size={16} />}
-              {sortWords[i]}
+              {t(sortWords[i])}
             </button>
           ))}
         </div>
@@ -320,13 +331,19 @@ function initialSelection(options, value) {
   return new Set(all.filter(v => !drop.has(v)))
 }
 
-function matchesSearch(option, term) {
-  return String(valueLabel(option.value)).toLowerCase().includes(term)
+function matchesSearch(option, term, labelOf) {
+  return String(labelOf(option.value)).toLowerCase().includes(term)
+    || String(option.value ?? '').toLowerCase().includes(term)
 }
 
 // Checkbox list of the column's values, with a search box. As in Excel, searching
 // narrows the list and Apply then keeps only the ticked values that match the search.
 function TextFilter({ field, value, loadValues, onApply, onCancel }) {
+  const i18n = useI18n()
+  const { t } = i18n
+  const labelOf = v => i18n.label(field.kind, v)
+  // A translated word (e.g. "rolka") also shows Optima's own value (ROLL)
+  const withOriginal = v => WORD_KINDS.has(field.kind) && v != null && labelOf(v) !== v
   const [state, setState] = useState({ options: null, truncated: false, error: null })
   const [selected, setSelected] = useState(() => new Set())
   const [search, setSearch] = useState('')
@@ -340,21 +357,26 @@ function TextFilter({ field, value, loadValues, onApply, onCancel }) {
         setState({ options, truncated: !!json.truncated, error: null })
         setSelected(initialSelection(options, value))
       })
-      .catch(() => { if (live) setState({ options: [], truncated: false, error: 'Could not load the values. Try again.' }) })
+      .catch(() => { if (live) setState({ options: [], truncated: false, error: true }) })
     return () => { live = false }
   }, [field.key, loadValues, value])
 
-  const { options, truncated, error } = state
+  const { truncated, error } = state
+  // The server sorts Optima's values; shown words may sort differently. Blanks stay last.
+  const options = state.options && field.kind
+    ? [...state.options].sort((a, b) => (a.value == null) - (b.value == null)
+        || String(labelOf(a.value)).localeCompare(String(labelOf(b.value)), i18n.locale, { numeric: true, sensitivity: 'base' }))
+    : state.options
   const term = search.trim().toLowerCase()
-  const visible = options ? (term ? options.filter(o => matchesSearch(o, term)) : options) : []
+  const visible = options ? (term ? options.filter(o => matchesSearch(o, term, labelOf)) : options) : []
   const visibleOn = visible.filter(o => selected.has(o.value)).length
   const allOn = visible.length > 0 && visibleOn === visible.length
 
   function onSearch(text) {
     setSearch(text)
     // New search results start ticked, as in Excel
-    const t = text.trim().toLowerCase()
-    if (t && options) setSelected(prev => new Set([...prev, ...options.filter(o => matchesSearch(o, t)).map(o => o.value)]))
+    const found = text.trim().toLowerCase()
+    if (found && options) setSelected(prev => new Set([...prev, ...options.filter(o => matchesSearch(o, found, labelOf)).map(o => o.value)]))
   }
 
   function toggle(v) {
@@ -393,18 +415,18 @@ function TextFilter({ field, value, loadValues, onApply, onCancel }) {
             className="input"
             value={search}
             onChange={e => onSearch(e.target.value)}
-            placeholder={`Search ${field.label}`}
-            aria-label={`Search ${field.label} values`}
+            placeholder={t('Search {label}', { label: field.label })}
+            aria-label={t('Search {label} values', { label: field.label })}
           />
         </div>
         {!options ? (
-          <p className="filter-menu__note"><Spinner size={14} /> Loading values…</p>
+          <p className="filter-menu__note"><Spinner size={14} /> {t('Loading values…')}</p>
         ) : error ? (
-          <p className="filter-menu__note filter-menu__note--error">{error}</p>
+          <p className="filter-menu__note filter-menu__note--error">{t('Could not load the values. Try again.')}</p>
         ) : visible.length === 0 ? (
-          <p className="filter-menu__note">{options.length ? 'No values match your search.' : 'No values.'}</p>
+          <p className="filter-menu__note">{t(options.length ? 'No values match your search.' : 'No values.')}</p>
         ) : (
-          <div className="filter-menu__list" role="group" aria-label={`${field.label} values`}>
+          <div className="filter-menu__list" role="group" aria-label={t('{label} values', { label: field.label })}>
             <label className="filter-menu__option filter-menu__option--all">
               <input
                 type="checkbox"
@@ -412,18 +434,21 @@ function TextFilter({ field, value, loadValues, onApply, onCancel }) {
                 ref={el => { if (el) el.indeterminate = visibleOn > 0 && !allOn }}
                 onChange={toggleAll}
               />
-              <span>{term ? '(Select all search results)' : '(Select all)'}</span>
+              <span>{t(term ? '(Select all search results)' : '(Select all)')}</span>
             </label>
             {visible.map(o => (
               <label key={o.value ?? '\u0000blank'} className={`filter-menu__option${o.value == null ? ' is-blank' : ''}`}>
                 <input type="checkbox" checked={selected.has(o.value)} onChange={() => toggle(o.value)} />
-                <span className="filter-menu__value" title={valueLabel(o.value)}>{valueLabel(o.value)}</span>
-                <span className="filter-menu__count">{o.count.toLocaleString()}</span>
+                <span className="filter-menu__value" title={withOriginal(o.value) ? `${labelOf(o.value)} (${o.value})` : labelOf(o.value)}>
+                  {labelOf(o.value)}
+                  {withOriginal(o.value) && <span className="filter-menu__orig">{o.value}</span>}
+                </span>
+                <span className="filter-menu__count">{i18n.num(o.count)}</span>
               </label>
             ))}
           </div>
         )}
-        {truncated && <p className="filter-menu__note">Showing the first {options.length.toLocaleString()} values. Search to find others.</p>}
+        {truncated && <p className="filter-menu__note">{t('Showing the first {n} values. Search to find others.', { n: i18n.num(options.length) })}</p>}
       </div>
       <MenuFooter canClear={!!value} canApply={!!options && chosen.length > 0} onClear={() => onApply(null)} onCancel={onCancel} />
     </form>
@@ -438,6 +463,7 @@ const RANGE_WORDS = {
 
 // From / To boxes for numbers, dates and line counts (both ends inclusive)
 function RangeFilter({ field, value, onApply, onCancel }) {
+  const { t } = useI18n()
   const isDate = field.type === 'date'
   const [min, setMin] = useState(value?.min ?? '')
   const [max, setMax] = useState(value?.max ?? '')
@@ -465,14 +491,14 @@ function RangeFilter({ field, value, onApply, onCancel }) {
     <form className="filter-menu__form" onSubmit={apply}>
       <div className="filter-menu__body">
         <div className="filter-menu__range">
-          <label htmlFor={`${ids}-min`}>From</label>
+          <label htmlFor={`${ids}-min`}>{t('From')}</label>
           <input id={`${ids}-min`} className="input" {...inputProps} value={min} onChange={e => setMin(e.target.value)} />
-          <label htmlFor={`${ids}-max`}>To</label>
+          <label htmlFor={`${ids}-max`}>{t('To')}</label>
           <input id={`${ids}-max`} className="input" {...inputProps} value={max} onChange={e => setMax(e.target.value)} />
         </div>
         {invalid
-          ? <p className="filter-menu__note filter-menu__note--error">{reversed ? '"From" must not be after "To".' : 'Enter numbers only.'}</p>
-          : <p className="filter-menu__note">{RANGE_WORDS[field.type]?.hint}</p>}
+          ? <p className="filter-menu__note filter-menu__note--error">{t(reversed ? '"From" must not be after "To".' : 'Enter numbers only.')}</p>
+          : <p className="filter-menu__note">{t(RANGE_WORDS[field.type]?.hint ?? '')}</p>}
       </div>
       <MenuFooter canClear={!!value} canApply={!invalid} onClear={() => onApply(null)} onCancel={onCancel} />
     </form>
@@ -480,17 +506,19 @@ function RangeFilter({ field, value, onApply, onCancel }) {
 }
 
 function MenuFooter({ canClear, canApply, onClear, onCancel }) {
+  const { t } = useI18n()
   return (
     <div className="filter-menu__footer">
-      {canClear && <button type="button" className="btn btn--ghost btn--xs filter-menu__clear" onClick={onClear}>Clear filter</button>}
-      <button type="button" className="btn btn--ghost btn--xs" onClick={onCancel}>Cancel</button>
-      <button type="submit" className="btn btn--primary btn--xs" disabled={!canApply}>Apply</button>
+      {canClear && <button type="button" className="btn btn--ghost btn--xs filter-menu__clear" onClick={onClear}>{t('Clear filter')}</button>}
+      <button type="button" className="btn btn--ghost btn--xs" onClick={onCancel}>{t('Cancel')}</button>
+      <button type="submit" className="btn btn--primary btn--xs" disabled={!canApply}>{t('Apply')}</button>
     </div>
   )
 }
 
 // One filter as a chip: opens its menu; when active it shows the filter and an X to remove it
 function FilterChip({ label, summary, open, onOpen, onRemove }) {
+  const { t } = useI18n()
   return (
     <span className={`filter-chip${summary ? ' is-active' : ''}`}>
       <button
@@ -498,7 +526,7 @@ function FilterChip({ label, summary, open, onOpen, onRemove }) {
         className="filter-chip__main"
         aria-haspopup="dialog"
         aria-expanded={open}
-        title={summary ? `${label}: ${summary}` : `Filter ${label}`}
+        title={summary ? `${label}: ${summary}` : t('Filter {label}', { label })}
         onClick={e => onOpen(e.currentTarget)}
       >
         <FunnelSimpleIcon size={13} weight={summary ? 'fill' : 'bold'} aria-hidden="true" />
@@ -508,7 +536,7 @@ function FilterChip({ label, summary, open, onOpen, onRemove }) {
         {!summary && <CaretDownIcon size={12} aria-hidden="true" />}
       </button>
       {summary && (
-        <button type="button" className="filter-chip__remove" aria-label={`Remove ${label} filter`} onClick={onRemove}>
+        <button type="button" className="filter-chip__remove" aria-label={t('Remove {label} filter', { label })} onClick={onRemove}>
           <XIcon size={12} />
         </button>
       )}
@@ -521,6 +549,7 @@ function FilterChip({ label, summary, open, onOpen, onRemove }) {
 // of the visible columns, then Clear all.
 // groups = [{ label, items: [{ key, label, summary }] }], applied = [{ key, label, summary }]
 export function FilterBar({ groups, applied, openKey, onOpen, onRemove, onClearAll }) {
+  const { t } = useI18n()
   const shownGroups = groups.filter(g => g.items.length)
   const anyActive = applied.length > 0 || shownGroups.some(g => g.items.some(i => i.summary))
   if (!shownGroups.length && !applied.length) return null
@@ -537,7 +566,7 @@ export function FilterBar({ groups, applied, openKey, onOpen, onRemove, onClearA
   )
 
   return (
-    <div className="filter-bar" role="group" aria-label="Filters">
+    <div className="filter-bar" role="group" aria-label={t('Filters')}>
       {shownGroups.map(g => (
         <div key={g.label} className="filter-bar__group">
           <span className="filter-bar__label">{g.label}</span>
@@ -546,14 +575,14 @@ export function FilterBar({ groups, applied, openKey, onOpen, onRemove, onClearA
       ))}
       {applied.length > 0 && (
         <div className="filter-bar__group">
-          {shownGroups.length > 0 && <span className="filter-bar__label">Columns</span>}
+          {shownGroups.length > 0 && <span className="filter-bar__label">{t('Columns')}</span>}
           {applied.map(chip)}
         </div>
       )}
       {anyActive && (
         <button type="button" className="btn btn--ghost btn--xs filter-bar__clear" onClick={onClearAll}>
           <XIcon size={12} />
-          Clear all filters
+          {t('Clear all filters')}
         </button>
       )}
     </div>
@@ -562,7 +591,7 @@ export function FilterBar({ groups, applied, openKey, onOpen, onRemove, onClearA
 
 // `ctx` is passed through to column.render(row, ctx), e.g. { q } for search highlighting
 export function DataCell({ column, row, ctx }) {
-  const title = column.title?.(row)
+  const title = column.title?.(row, ctx)
   return (
     <td className={cellClass(column, row) || undefined} title={title || undefined}>
       {column.render(row, ctx)}
@@ -632,12 +661,13 @@ export function LineItems({ rows, columns, width, titleKey, amountKey, ctx }) {
 }
 
 export function ExpandButton({ open, onToggle, label }) {
+  const { t } = useI18n()
   return (
     <button
       type="button"
       className="expand-btn"
       aria-expanded={open}
-      aria-label={`${open ? 'Hide' : 'Show'} ${label}`}
+      aria-label={t(open ? 'Hide {what}' : 'Show {what}', { what: label })}
       onClick={e => { e.stopPropagation(); onToggle() }}
     >
       <CaretRightIcon size={14} weight="bold" />
@@ -646,23 +676,24 @@ export function ExpandButton({ open, onToggle, label }) {
 }
 
 export function Pager({ page, pages, total, onChange }) {
+  const { t, num, count } = useI18n()
   if (!total) return null
   return (
     <footer className="pager">
-      <span>{total.toLocaleString()} {total === 1 ? 'record' : 'records'}</span>
+      <span>{count(total, 'record')}</span>
       {pages > 1 && (
         <div className="pager__controls">
-          <button type="button" className="icon-btn icon-btn--bordered" aria-label="First page" disabled={page <= 1} onClick={() => onChange(1)}>
+          <button type="button" className="icon-btn icon-btn--bordered" aria-label={t('First page')} disabled={page <= 1} onClick={() => onChange(1)}>
             <CaretDoubleLeftIcon size={14} />
           </button>
-          <button type="button" className="icon-btn icon-btn--bordered" aria-label="Previous page" disabled={page <= 1} onClick={() => onChange(page - 1)}>
+          <button type="button" className="icon-btn icon-btn--bordered" aria-label={t('Previous page')} disabled={page <= 1} onClick={() => onChange(page - 1)}>
             <CaretLeftIcon size={14} />
           </button>
-          <span className="pager__page">Page {page.toLocaleString()} of {pages.toLocaleString()}</span>
-          <button type="button" className="icon-btn icon-btn--bordered" aria-label="Next page" disabled={page >= pages} onClick={() => onChange(page + 1)}>
+          <span className="pager__page">{t('Page {page} of {pages}', { page: num(page), pages: num(pages) })}</span>
+          <button type="button" className="icon-btn icon-btn--bordered" aria-label={t('Next page')} disabled={page >= pages} onClick={() => onChange(page + 1)}>
             <CaretRightIcon size={14} />
           </button>
-          <button type="button" className="icon-btn icon-btn--bordered" aria-label="Last page" disabled={page >= pages} onClick={() => onChange(pages)}>
+          <button type="button" className="icon-btn icon-btn--bordered" aria-label={t('Last page')} disabled={page >= pages} onClick={() => onChange(pages)}>
             <CaretDoubleRightIcon size={14} />
           </button>
         </div>

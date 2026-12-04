@@ -1,4 +1,4 @@
-import { Fragment, useState, useEffect, useCallback, useRef } from 'react'
+import { Fragment, useState, useEffect, useCallback, useMemo, useRef } from 'react'
 import {
   IconContext,
   ArrowsClockwiseIcon,
@@ -40,59 +40,19 @@ import {
 } from './ui'
 import { COMPACT_TABLE, fallbackWidth, fitColumns, useElementWidth } from './layout'
 import { filterSummary, hasFilters, passesText } from './filters'
+import { I18nProvider, makeI18n, saveLang, savedLang, useI18n } from './i18n'
 
 const API = '/api'
 
 // ── Formatting helpers ────────────────────────────────────────────────────────
-// Amounts are shown in their own currency. Optima exports ISO codes (PLN, EUR, USD, CAD);
-// en-GB keeps every symbol unambiguous: €22,322.16, PLN 22,322.16, US$…, CA$…
-// An amount with no currency is shown as a plain number rather than guessing one.
-const PLAIN_NUMBER = new Intl.NumberFormat('en-GB', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
-const moneyFormats = new Map()
+// Numbers, amounts and dates are formatted for the current language (see i18n.js).
+// Column renderers get it as ctx.i18n.
 
-function moneyFormat(currency) {
-  const code = String(currency ?? '').trim()
-  if (!moneyFormats.has(code)) {
-    let fmt = PLAIN_NUMBER
-    if (code) {
-      try {
-        fmt = new Intl.NumberFormat('en-GB', { style: 'currency', currency: code })
-      } catch {
-        // Not an ISO code: keep the label the export gave
-        fmt = { format: n => `${PLAIN_NUMBER.format(n)} ${code}` }
-      }
-    }
-    moneyFormats.set(code, fmt)
-  }
-  return moneyFormats.get(code)
-}
+// An amount in its own currency, or the empty-cell marker
+const money = (ctx, n, currency) => ctx.i18n.moneyText(n, currency) ?? <Nil />
 
-// Plain text, for title tooltips on cells too narrow for a large amount
-function moneyText(n, currency) {
-  if (n == null || Number.isNaN(n)) return undefined
-  return moneyFormat(currency).format(n)
-}
-
-function money(n, currency) {
-  return moneyText(n, currency) ?? <Nil />
-}
-
-function timeAgo(value) {
-  const t = new Date(value).getTime()
-  if (!Number.isFinite(t)) return ''
-  const s = Math.max(0, Math.round((Date.now() - t) / 1000))
-  if (s < 45) return 'just now'
-  const m = Math.round(s / 60)
-  if (m < 60) return `${m} min ago`
-  const h = Math.round(m / 60)
-  if (h < 24) return `${h} h ago`
-  const d = Math.round(h / 24)
-  return d === 1 ? 'yesterday' : `${d} days ago`
-}
-
-function plural(n, one, many) {
-  return `${n.toLocaleString()} ${n === 1 ? one : many}`
-}
+// The same as plain text, for tooltips on cells too narrow for a large amount
+const moneyTitle = (ctx, n, currency) => ctx.i18n.moneyText(n, currency)
 
 const escapeRegex = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 
@@ -114,6 +74,19 @@ function Highlight({ text, q }) {
 // Searchable field: highlighted text, or the empty-cell marker
 const hl = (value, ctx) => (value === '' || value == null ? <Nil /> : <Highlight text={value} q={ctx?.q} />)
 const orEmpty = v => (v === '' || v == null ? <Nil /> : v)
+
+// A column holding an Optima value that has a word in the other language (see
+// VALUE_WORDS in i18n.js) or a Polish company form to shorten. The cell shows the word;
+// its tooltip keeps Optima's own text, e.g. "przelew" or the full company name.
+// Filters and sorting still use Optima's values.
+const optimaValue = (kind, get, { highlight = false } = {}) => ({
+  kind,
+  render: (row, ctx) => {
+    const shown = ctx.i18n.value(kind, get(row))
+    return highlight ? hl(shown, ctx) : orEmpty(shown)
+  },
+  title: row => get(row) || undefined,
+})
 
 // ── Data hook ─────────────────────────────────────────────────────────────────
 // One paged, searchable, sortable list. `version` is anything that changes when the
@@ -241,18 +214,19 @@ function useFilterMenu() {
   return { menu, open, close }
 }
 
-const filterField = c => ({ key: c.key, label: c.label, type: c.filter, sort: c.sort })
+const filterField = c => ({ key: c.key, label: c.label, type: c.filter, sort: c.sort, kind: c.kind })
 
 // Everything a table needs for filtering: header buttons, the filter bar, the menu.
 // `lineFields` are order-line filters, which have no header of their own.
 function TableFilters({ hook, menu, visible, hidden, lineFields = [] }) {
+  const i18n = useI18n()
   const fields = [...visible, ...hidden].filter(c => c.filter).map(filterField).concat(lineFields)
   const byKey = Object.fromEntries(fields.map(f => [f.key, f]))
-  const item = f => ({ key: f.key, label: f.label, summary: filterSummary(f.type, hook.filters[f.key]) })
+  const item = f => ({ key: f.key, label: f.label, summary: filterSummary(f, hook.filters[f.key], i18n) })
 
   const groups = [
-    { label: 'Order lines', items: lineFields.map(item) },
-    { label: 'More columns', items: hidden.filter(c => c.filter).map(c => item(filterField(c))) },
+    { label: i18n.t('Order lines'), items: lineFields.map(item) },
+    { label: i18n.t('More columns'), items: hidden.filter(c => c.filter).map(c => item(filterField(c))) },
   ]
   const applied = visible.filter(c => c.filter && hook.filters[c.key]).map(c => item(filterField(c)))
   const open = menu.menu
@@ -300,36 +274,50 @@ function headerFilter(column, hook, menu) {
 // render(row, ctx) receives ctx = { q } so searchable fields can highlight matches.
 // `filter` is the column's filter type ('text' | 'number' | 'date' | 'count'); the
 // backend has a matching entry for every key (db.js *_FILTER_FIELDS).
+// Labels are English and translated where they are shown (useLocalColumns); Polish
+// labels are longer, so some columns have a wider `widthPl`.
 const EXPAND_W = 40
 
 function QtyPill({ item }) {
+  const { t } = useI18n()
   const low = item.reorderPoint > 0 && item.qtyOnHand <= item.reorderPoint
   const cls = item.qtyOnHand === 0 ? ' qty--zero' : low ? ' qty--low' : ''
   return (
-    <span className={`qty${cls}`} title={item.qtyOnHand === 0 ? 'Out of stock' : low ? 'At or below reorder point' : undefined}>
+    <span className={`qty${cls}`} title={item.qtyOnHand === 0 ? t('Out of stock') : low ? t('At or below reorder point') : undefined}>
       {item.qtyOnHand}
     </span>
   )
 }
 
 function OrderStatus({ status }) {
+  const { t } = useI18n()
   if (!status) return <Nil />
-  return <span className={`badge badge--${status === 'closed' ? 'neutral' : 'success'} badge--cap`}>{status}</span>
+  return <span className={`badge badge--${status === 'closed' ? 'neutral' : 'success'} badge--cap`}>{t(status)}</span>
+}
+
+// Column labels in the current language, with the Polish widths where they differ
+function useLocalColumns(columns) {
+  const i18n = useI18n()
+  return useMemo(() => columns.map(c => ({
+    ...c,
+    label: i18n.t(c.label),
+    ...(i18n.lang === 'pl' && c.widthPl && { width: c.widthPl }),
+  })), [columns, i18n])
 }
 
 const INVENTORY_COLUMNS = [
   { key: 'name',         label: 'Item Name',   sort: 'name',         filter: 'text',   rank: 1,  flex: true, min: 150, className: 'cell-strong cell-wrap', render: (i, ctx) => hl(i.name, ctx) },
-  { key: 'category',     label: 'Category',    sort: 'category',     filter: 'text',   rank: 10, width: 116, render: i => orEmpty(i.category), title: i => i.category },
+  { key: 'category',     label: 'Category',    sort: 'category',     filter: 'text',   rank: 10, width: 116, ...optimaValue('category', i => i.category) },
   { key: 'description',  label: 'Description', sort: 'description',  filter: 'text',   rank: 9,  flex: true, min: 130, render: (i, ctx) => hl(i.description, ctx), title: i => i.description },
-  { key: 'partNo',       label: 'Part #',      sort: 'partNo',       filter: 'text',   rank: 3,  width: 100, className: 'mono', render: (i, ctx) => hl(i.partNo, ctx), title: i => i.partNo },
+  { key: 'partNo',       label: 'Part #',      sort: 'partNo',       filter: 'text',   rank: 3,  width: 100, widthPl: 112, className: 'mono', render: (i, ctx) => hl(i.partNo, ctx), title: i => i.partNo },
   // The exports carry no currency for sales prices, so none is shown
-  { key: 'salesPrice',   label: 'Sales Price', sort: 'salesPrice',   filter: 'number', rank: 8,  width: 120, align: 'right', render: i => money(i.salesPrice) },
-  { key: 'cost',         label: 'Cost',        sort: 'cost',         filter: 'number', rank: 7,  width: 112, align: 'right', render: i => money(i.cost, i.costCurrency), title: i => moneyText(i.cost, i.costCurrency) },
+  { key: 'salesPrice',   label: 'Sales Price', sort: 'salesPrice',   filter: 'number', rank: 8,  width: 120, widthPl: 148, align: 'right', render: (i, ctx) => money(ctx, i.salesPrice) },
+  { key: 'cost',         label: 'Cost',        sort: 'cost',         filter: 'number', rank: 7,  width: 112, align: 'right', render: (i, ctx) => money(ctx, i.cost, i.costCurrency), title: (i, ctx) => moneyTitle(ctx, i.cost, i.costCurrency) },
   { key: 'qtyOnHand',    label: 'Qty On Hand', sort: 'qtyOnHand',    filter: 'number', rank: 2,  width: 132, align: 'right', render: i => <QtyPill item={i} /> },
   // The unit the item is stocked in; orders can use other units (see the order lines)
-  { key: 'uom',          label: 'U/M',         sort: 'uom',          filter: 'text',   rank: 2.5, width: 84, render: i => orEmpty(i.uom), title: i => i.uom },
-  { key: 'qtyOnSO',      label: 'On SO',       sort: 'qtyOnSO',      filter: 'number', rank: 4,  width: 92,  align: 'right', render: i => i.qtyOnSO },
-  { key: 'qtyOnOrder',   label: 'On PO',       sort: 'qtyOnOrder',   filter: 'number', rank: 5,  width: 92,  align: 'right', render: i => i.qtyOnOrder },
+  { key: 'uom',          label: 'U/M',         sort: 'uom',          filter: 'text',   rank: 2.5, width: 84, ...optimaValue('uom', i => i.uom) },
+  { key: 'qtyOnSO',      label: 'On SO',       sort: 'qtyOnSO',      filter: 'number', rank: 4,  width: 92,  widthPl: 122, align: 'right', render: i => i.qtyOnSO },
+  { key: 'qtyOnOrder',   label: 'On PO',       sort: 'qtyOnOrder',   filter: 'number', rank: 5,  width: 92,  widthPl: 124, align: 'right', render: i => i.qtyOnOrder },
   { key: 'reorderPoint', label: 'Reorder Pt',  sort: 'reorderPoint', filter: 'number', rank: 6,  width: 124, align: 'right', render: i => i.reorderPoint || <Nil /> },
 ]
 
@@ -338,33 +326,33 @@ const orderNumber = o => o.SOP || o.number
 // Status has no column filter: the Open / Closed / All switch above the table is that filter
 const SALES_COLUMNS = [
   { key: 'number',     label: 'Order #',   sort: 'number',           filter: 'text',   rank: 1,  width: 104, className: 'cell-strong mono', render: (o, ctx) => hl(orderNumber(o), ctx), title: orderNumber },
-  { key: 'status',     label: 'Status',    sort: 'status',                             rank: 4,  width: 84,  render: o => <OrderStatus status={o.status} /> },
-  { key: 'customer',   label: 'Customer',  sort: 'tdgProject',       filter: 'text',   rank: 2,  flex: true, min: 144, className: 'cell-strong', render: (o, ctx) => hl(o.tdgProject, ctx), title: o => o.tdgProject },
+  { key: 'status',     label: 'Status',    sort: 'status',                             rank: 4,  width: 84,  widthPl: 112, render: o => <OrderStatus status={o.status} /> },
+  { key: 'customer',   label: 'Customer',  sort: 'tdgProject',       filter: 'text',   rank: 2,  flex: true, min: 144, className: 'cell-strong', ...optimaValue('company', o => o.tdgProject, { highlight: true }) },
   { key: 'date',       label: 'Date',      sort: 'date',             filter: 'date',   rank: 8,  width: 104, render: o => orEmpty(o.date) },
-  { key: 'shipDate',   label: 'Ship Date', sort: 'shipDate',         filter: 'date',   rank: 7,  width: 116, render: o => orEmpty(o.ODD) },
+  { key: 'shipDate',   label: 'Ship Date', sort: 'shipDate',         filter: 'date',   rank: 7,  width: 116, widthPl: 134, render: o => orEmpty(o.ODD) },
   { key: 'dueDate',    label: 'Due Date',  sort: 'dueDate',          filter: 'date',   rank: 6,  width: 116, render: o => orEmpty(o.dueDate) },
   { key: 'currency',   label: 'Currency',  sort: 'currency',         filter: 'text',   rank: 12, width: 112, render: o => orEmpty(o.currency) },
-  { key: 'poNumber',   label: 'P.O.#',     sort: 'poNumber',         filter: 'text',   rank: 9,  width: 96,  render: o => orEmpty(o.po), title: o => o.po },
-  { key: 'via',        label: 'Via',       sort: 'shipMethod',       filter: 'text',   rank: 11, width: 100, render: o => orEmpty(o.via), title: o => o.via },
+  { key: 'poNumber',   label: 'P.O.#',     sort: 'poNumber',         filter: 'text',   rank: 9,  width: 96,  widthPl: 132, render: o => orEmpty(o.po), title: o => o.po },
+  { key: 'via',        label: 'Via',       sort: 'shipMethod',       filter: 'text',   rank: 11, width: 100, widthPl: 116, render: o => orEmpty(o.via), title: o => o.via },
   { key: 'fob',        label: 'FOB',       sort: 'fob',              filter: 'text',   rank: 13, width: 84,  render: o => orEmpty(o.fob), title: o => o.fob },
-  { key: 'printed',    label: 'Printed',   sort: 'printed',          filter: 'text',   rank: 14, width: 104, render: o => orEmpty(o.printed) },
-  { key: 'lines',      label: 'Lines',                               filter: 'count',  rank: 10, width: 80,  align: 'right', render: o => o.lines?.length ?? 0 },
-  { key: 'total',      label: 'Total',     sort: 'total',            filter: 'number', rank: 3,  width: 128, align: 'right', className: 'cell-strong', render: o => money(o.total, o.currency), title: o => moneyText(o.total, o.currency) },
-  { key: 'balance',    label: 'Balance',   sort: 'balanceRemaining', filter: 'number', rank: 5,  width: 128, align: 'right', className: 'cell-strong', render: o => money(o.openBalance ?? o.total, o.currency), title: o => moneyText(o.openBalance ?? o.total, o.currency) },
+  { key: 'printed',    label: 'Printed',   sort: 'printed',          filter: 'text',   rank: 14, width: 104, widthPl: 146, render: o => orEmpty(o.printed) },
+  { key: 'lines',      label: 'Lines',                               filter: 'count',  rank: 10, width: 80,  widthPl: 94, align: 'right', render: o => o.lines?.length ?? 0 },
+  { key: 'total',      label: 'Total',     sort: 'total',            filter: 'number', rank: 3,  width: 128, widthPl: 144, align: 'right', className: 'cell-strong', render: (o, ctx) => money(ctx, o.total, o.currency), title: (o, ctx) => moneyTitle(ctx, o.total, o.currency) },
+  { key: 'balance',    label: 'Balance',   sort: 'balanceRemaining', filter: 'number', rank: 5,  width: 128, widthPl: 144, align: 'right', className: 'cell-strong', render: (o, ctx) => money(ctx, o.openBalance ?? o.total, o.currency), title: (o, ctx) => moneyTitle(ctx, o.openBalance ?? o.total, o.currency) },
 ]
 
 // Also used for TDG purchase orders: same document shape, same columns
 const PURCHASE_COLUMNS = [
   { key: 'number',   label: 'Order #',  sort: 'number',      filter: 'text',   rank: 1,  width: 104, className: 'cell-strong mono', render: (o, ctx) => hl(orderNumber(o), ctx), title: orderNumber },
-  { key: 'status',   label: 'Status',   sort: 'status',                        rank: 4,  width: 84,  render: o => <OrderStatus status={o.status} /> },
-  { key: 'vendor',   label: 'Vendor',   sort: 'vendor',      filter: 'text',   rank: 2,  flex: true, min: 144, className: 'cell-strong', render: (o, ctx) => hl(o.vendor, ctx), title: o => o.vendor },
+  { key: 'status',   label: 'Status',   sort: 'status',                        rank: 4,  width: 84,  widthPl: 112, render: o => <OrderStatus status={o.status} /> },
+  { key: 'vendor',   label: 'Vendor',   sort: 'vendor',      filter: 'text',   rank: 2,  flex: true, min: 144, className: 'cell-strong', ...optimaValue('company', o => o.vendor, { highlight: true }) },
   { key: 'date',     label: 'Date',     sort: 'date',        filter: 'date',   rank: 6,  width: 104, render: o => orEmpty(o.date) },
-  { key: 'dueDate',  label: 'Expected', sort: 'dueDate',     filter: 'date',   rank: 5,  width: 116, render: o => orEmpty(o.dueDate) },
+  { key: 'dueDate',  label: 'Expected', sort: 'dueDate',     filter: 'date',   rank: 5,  width: 116, widthPl: 154, render: o => orEmpty(o.dueDate) },
   { key: 'currency', label: 'Currency', sort: 'currency',    filter: 'text',   rank: 10, width: 112, render: o => orEmpty(o.currency) },
-  { key: 'terms',    label: 'Terms',    sort: 'terms',       filter: 'text',   rank: 8,  width: 96,  render: o => orEmpty(o.terms), title: o => o.terms },
+  { key: 'terms',    label: 'Terms',    sort: 'terms',       filter: 'text',   rank: 8,  width: 96,  widthPl: 110, ...optimaValue('terms', o => o.terms) },
   { key: 'shipTo',   label: 'Ship To',  sort: 'shipToAddr2', filter: 'text',   rank: 9,  width: 140, render: o => orEmpty(o.shipToAddr2), title: o => o.shipToAddr2 },
-  { key: 'lines',    label: 'Lines',                         filter: 'count',  rank: 7,  width: 80,  align: 'right', render: o => o.lines?.length ?? 0 },
-  { key: 'total',    label: 'Total',    sort: 'total',       filter: 'number', rank: 3,  width: 128, align: 'right', className: 'cell-strong', render: o => money(o.total, o.currency), title: o => moneyText(o.total, o.currency) },
+  { key: 'lines',    label: 'Lines',                         filter: 'count',  rank: 7,  width: 80,  widthPl: 94, align: 'right', render: o => o.lines?.length ?? 0 },
+  { key: 'total',    label: 'Total',    sort: 'total',       filter: 'number', rank: 3,  width: 128, widthPl: 144, align: 'right', className: 'cell-strong', render: (o, ctx) => money(ctx, o.total, o.currency), title: (o, ctx) => moneyTitle(ctx, o.total, o.currency) },
 ]
 
 // Filters on order lines: an order is shown when one of its lines matches all of them,
@@ -372,21 +360,21 @@ const PURCHASE_COLUMNS = [
 const SALES_LINE_FILTERS = [
   { key: 'line.sku',      label: 'SKU',       type: 'text', prop: 'tdgItemNo' },
   { key: 'line.item',     label: 'Item',      type: 'text', prop: 'item' },
-  { key: 'line.uom',      label: 'U/M',       type: 'text', prop: 'unitOfMeasure' },
+  { key: 'line.uom',      label: 'U/M',       type: 'text', prop: 'unitOfMeasure', kind: 'uom' },
   { key: 'line.prgmCont', label: 'PRGM/CONT', type: 'text', prop: 'prgmCont' },
 ]
 const PURCHASE_LINE_FILTERS = [
   { key: 'line.mfgrPartNo', label: 'MFGR PN#', type: 'text', prop: 'mfgrPartNo' },
   { key: 'line.item',       label: 'Item',     type: 'text', prop: 'item' },
-  { key: 'line.uom',        label: 'U/M',      type: 'text', prop: 'unitOfMeasure' },
+  { key: 'line.uom',        label: 'U/M',      type: 'text', prop: 'unitOfMeasure', kind: 'uom' },
 ]
 
 const backorderedClass = l => (l.backordered > 0 ? 'text-alert' : '')
 
 // Line rows carry their order's currency (added where the lines are rendered)
 const lineMoney = key => ({
-  render: l => money(l[key], l.currency),
-  title: l => moneyText(l[key], l.currency),
+  render: (l, ctx) => money(ctx, l[key], l.currency),
+  title: (l, ctx) => moneyTitle(ctx, l[key], l.currency),
 })
 
 const SALES_LINE_COLUMNS = [
@@ -395,7 +383,7 @@ const SALES_LINE_COLUMNS = [
   { key: 'description', label: 'Description',  flex: true, min: 140, render: l => orEmpty(l.description), title: l => l.description },
   { key: 'prgmCont',    label: 'PRGM/CONT',    width: 104, render: l => orEmpty(l.prgmCont), title: l => l.prgmCont },
   { key: 'ploc',        label: 'PLOC',         width: 60,  render: l => orEmpty(l.ploc) },
-  { key: 'um',          label: 'U/M',          width: 64,  render: l => orEmpty(l.unitOfMeasure) },
+  { key: 'um',          label: 'U/M',          width: 64,  ...optimaValue('uom', l => l.unitOfMeasure) },
   { key: 'qty',         label: 'Qty',          width: 56,  align: 'right', render: l => l.qty },
   { key: 'invoiced',    label: 'Invoiced',     width: 76,  align: 'right', render: l => l.invoiced ?? 0 },
   { key: 'backordered', label: 'Backordered',  width: 100, align: 'right', cellClass: backorderedClass, render: l => l.backordered ?? 0 },
@@ -407,7 +395,7 @@ const PURCHASE_LINE_COLUMNS = [
   { key: 'mfgrPartNo',  label: 'MFGR PN#',    width: 112, className: 'mono', render: (l, ctx) => hl(l.mfgrPartNo, ctx), title: l => l.mfgrPartNo },
   { key: 'item',        label: 'Item',        flex: true, min: 120, className: 'cell-strong', render: (l, ctx) => hl(l.item, ctx), title: l => l.item },
   { key: 'description', label: 'Description', flex: true, min: 140, render: l => orEmpty(l.description), title: l => l.description },
-  { key: 'um',          label: 'U/M',         width: 64,  render: l => orEmpty(l.unitOfMeasure) },
+  { key: 'um',          label: 'U/M',         width: 64,  ...optimaValue('uom', l => l.unitOfMeasure) },
   { key: 'qty',         label: 'Qty',         width: 56,  align: 'right', render: l => l.qty },
   { key: 'received',    label: 'Received',    width: 80,  align: 'right', render: l => l.received ?? 0 },
   { key: 'backordered', label: 'Backordered', width: 100, align: 'right', cellClass: backorderedClass, render: l => l.backordered ?? 0 },
@@ -419,10 +407,11 @@ const PURCHASE_LINE_COLUMNS = [
 const hiddenFields = (columns, row, ctx) => columns.map(c => ({ key: c.key, label: c.label, value: c.render(row, ctx) }))
 
 function ExpandAllButton({ allExpanded, onClick }) {
+  const { t } = useI18n()
   return (
     <button type="button" className="btn btn--ghost" onClick={onClick}>
       {allExpanded ? <ArrowsInLineVerticalIcon /> : <ArrowsOutLineVerticalIcon />}
-      {allExpanded ? 'Collapse all' : 'Expand all'}
+      {t(allExpanded ? 'Collapse all' : 'Expand all')}
     </button>
   )
 }
@@ -433,6 +422,9 @@ function InventoryPage({ totalCount, lastSync, notices, onRefresh }) {
   const hook = usePagedData('inventory', { version: lastSync })
   const { data: items, meta, search, query, loading, onSearch, onPage, reload, sortField, sortDir, onSort } = hook
   const menu = useFilterMenu()
+  const i18n = useI18n()
+  const { t } = i18n
+  const columns = useLocalColumns(INVENTORY_COLUMNS)
   const [expanded, setExpanded] = useState(new Set())
   const scrollRef = useRef(null)
   const tableWidth = useElementWidth(scrollRef) || fallbackWidth()
@@ -448,8 +440,8 @@ function InventoryPage({ totalCount, lastSync, notices, onRefresh }) {
   }
 
   const sort = { field: sortField, dir: sortDir, onSort }
-  const ctx = { q: query }
-  const { visible, hidden } = fitColumns(INVENTORY_COLUMNS, tableWidth - EXPAND_W)
+  const ctx = { q: query, i18n }
+  const { visible, hidden } = fitColumns(columns, tableWidth - EXPAND_W)
   const colCount = visible.length + 1
 
   // Expand/collapse acts on the rows currently rendered. The table is paginated,
@@ -464,14 +456,14 @@ function InventoryPage({ totalCount, lastSync, notices, onRefresh }) {
   return (
     <div className="page">
       <PageHeader
-        title="Inventory"
-        meta={query || filtered ? plural(meta.total, 'match', 'matches') : plural(meta.total, 'item', 'items')}
+        title={t('Inventory')}
+        meta={i18n.count(meta.total, query || filtered ? 'match' : 'item')}
         loading={loading}
         search={<>
           <SearchField
             value={search}
             onChange={onSearch}
-            placeholder="Search by item name, description or part number"
+            placeholder={t('Search by item name, description or part number')}
           />
           <TableFilters hook={hook} menu={menu} visible={visible} hidden={hidden} />
         </>}
@@ -481,10 +473,10 @@ function InventoryPage({ totalCount, lastSync, notices, onRefresh }) {
             href={`${API}/inventory/export${hook.listQuery ? `?${hook.listQuery}` : ''}`}
             download
             className="btn btn--secondary"
-            title={query || filtered ? 'Exports the rows that match your search and filters' : 'Exports every item'}
+            title={t(query || filtered ? 'Exports the rows that match your search and filters' : 'Exports every item')}
           >
             <DownloadSimpleIcon />
-            Export CSV
+            {t('Export CSV')}
           </a>
           <RefreshButton onClick={() => { reload(); onRefresh() }} />
         </>}
@@ -497,7 +489,7 @@ function InventoryPage({ totalCount, lastSync, notices, onRefresh }) {
           <ColGroup columns={visible} lead={EXPAND_W} />
           <thead>
             <tr>
-              <th className="col-expand"><span className="sr-only">Details</span></th>
+              <th className="col-expand"><span className="sr-only">{t('Details')}</span></th>
               {visible.map(c => <ColumnHeader key={c.key} column={c} sort={sort} filter={headerFilter(c, hook, menu)} />)}
             </tr>
           </thead>
@@ -507,10 +499,10 @@ function InventoryPage({ totalCount, lastSync, notices, onRefresh }) {
                 <EmptyRow
                   cols={colCount}
                   icon={PackageIcon}
-                  title={totalCount === 0 ? 'No inventory yet' : filtered ? 'No items match these filters' : 'No items match your search'}
-                  text={totalCount === 0
+                  title={t(totalCount === 0 ? 'No inventory yet' : filtered ? 'No items match these filters' : 'No items match your search')}
+                  text={t(totalCount === 0
                     ? 'Import the Optima sheets to load inventory.'
-                    : filtered ? 'Change or clear the filters above.' : 'Try a different item name, description or part number.'}
+                    : filtered ? 'Change or clear the filters above.' : 'Try a different item name, description or part number.')}
                 />
               )
             ) : items.map(i => {
@@ -524,7 +516,7 @@ function InventoryPage({ totalCount, lastSync, notices, onRefresh }) {
                     onClick={expandable ? () => toggle(i.id) : undefined}
                   >
                     <td className="col-expand">
-                      {expandable && <ExpandButton open={isOpen} onToggle={() => toggle(i.id)} label={`details for ${i.name}`} />}
+                      {expandable && <ExpandButton open={isOpen} onToggle={() => toggle(i.id)} label={t('details for {name}', { name: i.name })} />}
                     </td>
                     {visible.map(c => <DataCell key={c.key} column={c} row={i} ctx={ctx} />)}
                   </tr>
@@ -535,7 +527,7 @@ function InventoryPage({ totalCount, lastSync, notices, onRefresh }) {
                           <DetailFields fields={hiddenFields(hidden, i, ctx)} />
                           {hasSites && (
                             <div className="detail__group">
-                              <p className="detail__title"><MapPinIcon size={14} />Rack locations and qty on hand</p>
+                              <p className="detail__title"><MapPinIcon size={14} />{t('Rack locations and qty on hand')}</p>
                               <ul className="site-list">
                                 {i.sites.map((s, idx) => (
                                   <li key={idx} className="site-chip">
@@ -570,6 +562,18 @@ const STATUS_OPTIONS = [
 
 const ORDER_TITLES = { sales: 'Sales Orders', purchase: 'Purchase Orders' }
 
+// Empty table title by page and Open / Closed / All
+const NO_ORDERS = {
+  sales:    { all: 'No sales orders',    open: 'No open sales orders',    closed: 'No closed sales orders' },
+  purchase: { all: 'No purchase orders', open: 'No open purchase orders', closed: 'No closed purchase orders' },
+}
+const NO_FILTER_MATCH = {
+  all:    'No orders match these filters. Change or clear them.',
+  open:   'No open orders match these filters. Change or clear them, or try All.',
+  closed: 'No closed orders match these filters. Change or clear them, or try All.',
+}
+const STATUS_NOUN = { all: 'order', open: 'openOrder', closed: 'closedOrder' }
+
 function OrdersPage({ subTab, notices, onRefresh, lastSync }) {
   const [expanded, setExpanded] = useState(new Set())
   const scrollRef = useRef(null)
@@ -582,20 +586,23 @@ function OrdersPage({ subTab, notices, onRefresh, lastSync }) {
   const isSales = subTab === 'sales'
   const hook = isSales ? soHook : poHook
   const menu = useFilterMenu()
-  const lineFilters = isSales ? SALES_LINE_FILTERS : PURCHASE_LINE_FILTERS
+  const i18n = useI18n()
+  const { t } = i18n
+  const columns = useLocalColumns(isSales ? SALES_COLUMNS : PURCHASE_COLUMNS)
+  const lineColumns = useLocalColumns(isSales ? SALES_LINE_COLUMNS : PURCHASE_LINE_COLUMNS)
+  const lineFilters = useLocalColumns(isSales ? SALES_LINE_FILTERS : PURCHASE_LINE_FILTERS)
   const activeLineFilters = lineFilters.filter(f => hook.filters[f.key])
   const filtered = hasFilters(hook.filters)
-  const title   = ORDER_TITLES[subTab]
-  const placeholder = isSales
+  const title   = t(ORDER_TITLES[subTab])
+  const placeholder = t(isSales
     ? 'Search by order #, customer, fixture, item, or cust item #'
-    : 'Search by order #, vendor, item, or mfgr part #'
+    : 'Search by order #, vendor, item, or mfgr part #')
   const statusFilter = hook.extra.status || 'all'
   const sort = { field: hook.sortField, dir: hook.sortDir, onSort: hook.onSort }
-  const ctx = { q: hook.query }
+  const ctx = { q: hook.query, i18n }
 
-  const { visible, hidden } = fitColumns(isSales ? SALES_COLUMNS : PURCHASE_COLUMNS, tableWidth - EXPAND_W)
+  const { visible, hidden } = fitColumns(columns, tableWidth - EXPAND_W)
   const colCount = visible.length + 1
-  const lineColumns = isSales ? SALES_LINE_COLUMNS : PURCHASE_LINE_COLUMNS
   // Detail panel padding (see .detail-row in App.css) and the line table's own border
   const detailWidth = tableWidth - (tableWidth < COMPACT_TABLE ? 24 : 78) - 2
 
@@ -618,11 +625,7 @@ function OrdersPage({ subTab, notices, onRefresh, lastSync }) {
   }
 
   const total = hook.meta.total
-  const headerMeta = hook.query || filtered
-    ? plural(total, 'match', 'matches')
-    : statusFilter === 'all'
-      ? plural(total, 'order', 'orders')
-      : plural(total, `${statusFilter} order`, `${statusFilter} orders`)
+  const headerMeta = i18n.count(total, hook.query || filtered ? 'match' : STATUS_NOUN[statusFilter] ?? 'order')
 
   return (
     <div className="page">
@@ -637,9 +640,9 @@ function OrdersPage({ subTab, notices, onRefresh, lastSync }) {
         actions={<>
           {expandableIds.length > 0 && <ExpandAllButton allExpanded={allExpanded} onClick={toggleAll} />}
           <Segmented
-            label="Order status"
+            label={t('Order status')}
             value={statusFilter}
-            options={STATUS_OPTIONS}
+            options={STATUS_OPTIONS.map(o => ({ ...o, label: t(o.label) }))}
             onChange={v => hook.setFilter('status', v === 'all' ? '' : v)}
           />
           <RefreshButton onClick={() => { hook.reload(); onRefresh() }} />
@@ -653,7 +656,7 @@ function OrdersPage({ subTab, notices, onRefresh, lastSync }) {
           <ColGroup columns={visible} lead={EXPAND_W} />
           <thead>
             <tr>
-              <th className="col-expand"><span className="sr-only">Details</span></th>
+              <th className="col-expand"><span className="sr-only">{t('Details')}</span></th>
               {visible.map(c => <ColumnHeader key={c.key} column={c} sort={sort} filter={headerFilter(c, hook, menu)} />)}
             </tr>
           </thead>
@@ -663,10 +666,10 @@ function OrdersPage({ subTab, notices, onRefresh, lastSync }) {
                 <EmptyRow
                   cols={colCount}
                   icon={isSales ? ReceiptIcon : TruckIcon}
-                  title={hook.query || filtered ? 'No matching orders' : `No ${statusFilter === 'all' ? '' : `${statusFilter} `}${title.toLowerCase()}`}
-                  text={filtered
-                    ? `No ${statusFilter === 'all' ? '' : `${statusFilter} `}orders match these filters. Change or clear them, or try All.`
-                    : hook.query ? 'Try a different order number, name or item.' : 'Nothing in the database for this filter.'}
+                  title={t(hook.query || filtered ? 'No matching orders' : NO_ORDERS[subTab][statusFilter])}
+                  text={t(filtered
+                    ? NO_FILTER_MATCH[statusFilter]
+                    : hook.query ? 'Try a different order number, name or item.' : 'Nothing in the database for this filter.')}
                 />
               )
             ) : hook.data.map(order => {
@@ -674,7 +677,7 @@ function OrdersPage({ subTab, notices, onRefresh, lastSync }) {
               const extra = (isSales
                 ? [['Customer code', order.customer], ['Comments', order.comments], ['Memo', order.memo]]
                 : [['PROJ/CUST', order.projCust], ['CONF', order.conf], ['Buyer', order.buyer], ['Comments', order.comments]]
-              ).filter(([, v]) => v).map(([label, value]) => ({ key: label, label, value }))
+              ).filter(([, v]) => v).map(([label, value]) => ({ key: label, label: t(label), value }))
               const allLines = order.lines || []
               // With line filters on, the detail lists only the lines that matched them
               const lines = activeLineFilters.length
@@ -684,7 +687,7 @@ function OrdersPage({ subTab, notices, onRefresh, lastSync }) {
                 <Fragment key={order.id}>
                   <tr className={`row is-clickable${isOpen ? ' is-open' : ''}`} onClick={() => toggle(order.id)}>
                     <td className="col-expand">
-                      <ExpandButton open={isOpen} onToggle={() => toggle(order.id)} label={`details for order ${orderNumber(order)}`} />
+                      <ExpandButton open={isOpen} onToggle={() => toggle(order.id)} label={t('details for order {number}', { number: orderNumber(order) })} />
                     </td>
                     {visible.map(c => <DataCell key={c.key} column={c} row={order} ctx={ctx} />)}
                   </tr>
@@ -694,12 +697,16 @@ function OrdersPage({ subTab, notices, onRefresh, lastSync }) {
                         <div className="detail">
                           <DetailFields fields={[...hiddenFields(hidden, order, ctx), ...extra]} />
                           {!allLines.length ? (
-                            <p className="detail__empty">No line items</p>
+                            <p className="detail__empty">{t('No line items')}</p>
                           ) : (
                             <>
                               {lines.length < allLines.length && (
                                 <p className="detail__title">
-                                  Showing {lines.length} of {plural(allLines.length, 'line', 'lines')}: the ones that match the order line filters
+                                  {t('Showing {shown} of {lines}: the ones that match the order line filters', {
+                                    shown: i18n.num(lines.length),
+                                    lines: i18n.count(allLines.length, 'line'),
+                                    total: i18n.num(allLines.length),
+                                  })}
                                 </p>
                               )}
                               <LineItems
@@ -729,32 +736,34 @@ function OrdersPage({ subTab, notices, onRefresh, lastSync }) {
 
 // ── Sidebar ───────────────────────────────────────────────────────────────────
 const NAV = [
-  { id: 'inventory', label: 'Inventory',       icon: PackageIcon, countKey: 'inventory' },
-  { id: 'sales',     label: 'Sales Orders',    icon: ReceiptIcon, countKey: 'salesOrders',    countTitle: 'Open sales orders' },
-  { id: 'purchase',  label: 'Purchase Orders', icon: TruckIcon,   countKey: 'purchaseOrders', countTitle: 'Open purchase orders' },
+  { id: 'inventory', label: 'Inventory',           icon: PackageIcon, countKey: 'inventory' },
+  { id: 'sales',     label: 'Sales Orders|nav',    icon: ReceiptIcon, countKey: 'salesOrders',    countTitle: 'Open sales orders' },
+  { id: 'purchase',  label: 'Purchase Orders|nav', icon: TruckIcon,   countKey: 'purchaseOrders', countTitle: 'Open purchase orders' },
 ]
 
-function formatHour(hour) {
-  const h = Number(hour)
-  const suffix = h >= 12 ? 'PM' : 'AM'
-  return `${h % 12 || 12}:00 ${suffix}`
-}
+// The language switch: each language named in its own language
+const LANG_OPTIONS = [
+  { value: 'en', label: 'EN', title: 'English', lang: 'en' },
+  { value: 'pl', label: 'PL', title: 'Polski',  lang: 'pl' },
+]
 
-function Sidebar({ view, onNavigate, counts, status, lastSync, importHour, importFolder, importing, importError, onUpdate, dark, onToggleTheme, onClose }) {
+function Sidebar({ view, onNavigate, counts, status, lastSync, importHour, importFolder, importing, importError, onUpdate, dark, onToggleTheme, onLang, onClose }) {
+  const i18n = useI18n()
+  const { t } = i18n
   return (
     <aside className="sidebar" id="sidebar">
       <div className="brand">
         <img src={logo} alt="" className="brand__logo" />
         <div className="brand__text">
           <p className="brand__name">Optima Connector</p>
-          <p className="brand__sub">Poland</p>
+          <p className="brand__sub">{t('Poland')}</p>
         </div>
-        <button type="button" className="icon-btn sidebar__close" aria-label="Close menu" onClick={onClose}>
+        <button type="button" className="icon-btn sidebar__close" aria-label={t('Close menu')} onClick={onClose}>
           <XIcon size={18} />
         </button>
       </div>
 
-      <nav className="nav" aria-label="Main">
+      <nav className="nav" aria-label={t('Main')}>
         {NAV.map(({ id, label, icon: Icon, countKey, countTitle }) => (
           <button
             key={id}
@@ -764,18 +773,18 @@ function Sidebar({ view, onNavigate, counts, status, lastSync, importHour, impor
             onClick={() => onNavigate(id)}
           >
             <Icon size={18} />
-            <span>{label}</span>
-            {countKey && <span className="nav__count" title={countTitle}>{(counts[countKey] ?? 0).toLocaleString()}</span>}
+            <span>{t(label)}</span>
+            {countKey && <span className="nav__count" title={countTitle && t(countTitle)}>{i18n.num(counts[countKey] ?? 0)}</span>}
           </button>
         ))}
       </nav>
 
-      <section className="sync-panel" aria-label="Imported data">
+      <section className="sync-panel" aria-label={t('Imported data')}>
         <div className="sync-panel__head">
           <StatusBadge status={status} />
           {lastSync && (
-            <time className="sync-panel__when" dateTime={lastSync} title={`Imported: ${new Date(lastSync).toLocaleString()}`}>
-              {timeAgo(lastSync)}
+            <time className="sync-panel__when" dateTime={lastSync} title={t('Imported: {when}', { when: new Date(lastSync).toLocaleString(i18n.locale) })}>
+              {i18n.ago(lastSync)}
             </time>
           )}
         </div>
@@ -784,19 +793,22 @@ function Sidebar({ view, onNavigate, counts, status, lastSync, importHour, impor
           className="btn btn--secondary btn--block"
           onClick={onUpdate}
           disabled={importing}
-          title={importFolder ? `Read the 3 files in ${importFolder}` : 'Set the folder in import.config.json'}
+          title={importFolder ? t('Read the 3 files in {folder}', { folder: importFolder }) : t('Set the folder in import.config.json')}
         >
           <ArrowsClockwiseIcon className={importing ? 'spin' : undefined} />
-          {importing ? 'Updating…' : 'Update now'}
+          {t(importing ? 'Updating…' : 'Update now')}
         </button>
-        <p className="sync-panel__note">Daily at {formatHour(importHour ?? 23)}</p>
-        {importError && <p className="sync-panel__error">{importError}</p>}
+        <p className="sync-panel__note">{t('Daily at {time}', { time: i18n.hour(importHour ?? 23) })}</p>
+        {importError && <p className="sync-panel__error">{i18n.serverMessage(importError)}</p>}
       </section>
 
-      <button type="button" className="btn btn--ghost btn--sm theme-toggle" onClick={onToggleTheme}>
-        {dark ? <SunIcon /> : <MoonIcon />}
-        {dark ? 'Light theme' : 'Dark theme'}
-      </button>
+      <div className="sidebar__prefs">
+        <button type="button" className="btn btn--ghost btn--sm theme-toggle" onClick={onToggleTheme}>
+          {dark ? <SunIcon /> : <MoonIcon />}
+          {t(dark ? 'Light theme' : 'Dark theme')}
+        </button>
+        <Segmented label={t('Language')} value={i18n.lang} options={LANG_OPTIONS} onChange={onLang} />
+      </div>
     </aside>
   )
 }
@@ -821,13 +833,16 @@ export default function App() {
   const [view,    setView]    = useState('inventory')
   const [navOpen, setNavOpen] = useState(false)
   const [dark,    setDark]    = useState(() => effectiveTheme() === 'dark')
+  const [lang,    setLang]    = useState(savedLang)
+  const i18n = useMemo(() => makeI18n(lang), [lang])
+  const { t } = i18n
 
   // State is only set once the response arrives, so polling from an effect is safe
   const fetchMeta = useCallback(() =>
     fetch(`${API}/data`)
       .then(res => (res.ok ? res.json() : Promise.reject(new Error(`HTTP ${res.status}`))))
-      .then(json => { setMeta(json); setError(null) })
-      .catch(() => setError('Is server.js running on port 3005?'))
+      .then(json => { setMeta(json); setError(false) })
+      .catch(() => setError(true))
   , [])
 
   useEffect(() => {
@@ -835,6 +850,9 @@ export default function App() {
     const id = setInterval(fetchMeta, 3000)
     return () => clearInterval(id)
   }, [fetchMeta])
+
+  // Screen readers and the browser's own spell-check follow the page language
+  useEffect(() => { document.documentElement.lang = lang }, [lang])
 
   // Escape closes the mobile navigation drawer
   useEffect(() => {
@@ -866,6 +884,12 @@ export default function App() {
     setNavOpen(false)
   }
 
+  // The language is remembered in this browser, like the theme
+  function changeLang(next) {
+    saveLang(next)
+    setLang(next)
+  }
+
   function toggleTheme() {
     const next = effectiveTheme() === 'dark' ? 'light' : 'dark'
     document.documentElement.dataset.theme = next
@@ -876,13 +900,14 @@ export default function App() {
   // Status messages shown under the page header on every page
   const notices = [
     error && (
-      <Callout key="backend-error" tone="danger" icon={WarningCircleIcon} title="Cannot reach the backend">
-        {error}
+      <Callout key="backend-error" tone="danger" icon={WarningCircleIcon} title={t('Cannot reach the backend')}>
+        {t('Check that the Optima Connector server is running.')}
       </Callout>
     ),
   ].filter(Boolean)
 
   return (
+    <I18nProvider value={i18n}>
     <IconContext.Provider value={ICON_DEFAULTS}>
       <div className={`shell${navOpen ? ' nav-open' : ''}`}>
         <Sidebar
@@ -898,6 +923,7 @@ export default function App() {
           onUpdate={updateNow}
           dark={dark}
           onToggleTheme={toggleTheme}
+          onLang={changeLang}
           onClose={() => setNavOpen(false)}
         />
         <div className="nav-backdrop" onClick={() => setNavOpen(false)} aria-hidden="true" />
@@ -907,7 +933,7 @@ export default function App() {
             <button
               type="button"
               className="icon-btn"
-              aria-label="Open menu"
+              aria-label={t('Open menu')}
               aria-expanded={navOpen}
               aria-controls="sidebar"
               onClick={() => setNavOpen(true)}
@@ -928,5 +954,6 @@ export default function App() {
         </div>
       </div>
     </IconContext.Provider>
+    </I18nProvider>
   )
 }
