@@ -140,7 +140,7 @@ app.get('*', (req, res, next) => {
   res.sendFile(path.join(FRONTEND_DIST, 'index.html'));
 });
 
-const PORT = Number(process.env.PORT) || 3005;
+const PORT = Number(process.env.PORT) || 3009;
 
 async function start() {
   try {
