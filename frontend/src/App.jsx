@@ -25,6 +25,8 @@ import {
   DetailFields,
   EmptyRow,
   ExpandButton,
+  FilterBar,
+  FilterMenu,
   LineItems,
   Nil,
   Notices,
@@ -37,6 +39,7 @@ import {
   StatusBadge,
 } from './ui'
 import { COMPACT_TABLE, fallbackWidth, fitColumns, useElementWidth } from './layout'
+import { filterSummary, hasFilters, passesText } from './filters'
 
 const API = '/api'
 
@@ -117,6 +120,8 @@ const orEmpty = v => (v === '' || v == null ? <Nil /> : v)
 // data behind the list changes (the last import time): a new value refetches the page.
 const EMPTY_PAGE = { key: null, data: [], meta: { total: 0, page: 1, pages: 1, limit: 50 } }
 
+// `filters` holds the Excel-style column filters, keyed by column (shapes in filters.js).
+// They live only as long as the page is open: nothing is remembered between visits.
 function usePagedData(endpoint, { initialFilters = {}, version = null } = {}) {
   const [search,     setSearch]     = useState('')   // what is typed in the search box
   const [query,      setQuery]      = useState('')   // the search the rows on screen are for
@@ -124,14 +129,18 @@ function usePagedData(endpoint, { initialFilters = {}, version = null } = {}) {
   const [sortField,  setSortField]  = useState('')
   const [sortDir,    setSortDir]    = useState('asc')
   const [extra,      setExtra]      = useState(initialFilters)
+  const [filters,    setFilters]    = useState({})
   const [refreshKey, setRefreshKey] = useState(0)
   const [result,     setResult]     = useState(EMPTY_PAGE)
 
-  const params = new URLSearchParams({ page, limit: 50 })
-  if (query) params.set('q', query)
-  if (sortField) { params.set('sort', sortField); params.set('dir', sortDir) }
-  Object.entries(extra).forEach(([k, v]) => { if (v) params.set(k, v) })
-  const url = `${API}/${endpoint}?${params}`
+  // Everything that decides which rows match, without paging (also used by the CSV export)
+  const listParams = new URLSearchParams()
+  if (query) listParams.set('q', query)
+  if (sortField) { listParams.set('sort', sortField); listParams.set('dir', sortDir) }
+  Object.entries(extra).forEach(([k, v]) => { if (v) listParams.set(k, v) })
+  if (hasFilters(filters)) listParams.set('filters', JSON.stringify(filters))
+  const listQuery = listParams.toString()
+  const url = `${API}/${endpoint}?page=${page}&limit=50${listQuery ? `&${listQuery}` : ''}`
   // The same URL is fetched again after Refresh or a new import
   const key = `${url}#${refreshKey}#${version ?? ''}`
   const loading = result.key !== key
@@ -171,20 +180,126 @@ function usePagedData(endpoint, { initialFilters = {}, version = null } = {}) {
     setPage(1)
   }
 
+  function setSort(field, dir) {
+    setSortField(field)
+    setSortDir(dir)
+    setPage(1)
+  }
+
   function setFilter(key, value) {
     setExtra(prev => ({ ...prev, [key]: value }))
     setPage(1)
   }
 
+  // One column filter; null removes it
+  function setColumnFilter(key, filter) {
+    setFilters(prev => {
+      const next = { ...prev }
+      if (filter) next[key] = filter
+      else delete next[key]
+      return next
+    })
+    setPage(1)
+  }
+
+  function clearFilters() {
+    setFilters({})
+    setPage(1)
+  }
+
+  // A column's value list for its filter menu, under the current search, status and
+  // every OTHER column filter (the column's own filter is left out, as in Excel)
+  const loadValues = useCallback(column => {
+    const params = new URLSearchParams({ column })
+    if (query) params.set('q', query)
+    Object.entries(extra).forEach(([k, v]) => { if (v) params.set(k, v) })
+    const others = { ...filters }
+    delete others[column]
+    if (hasFilters(others)) params.set('filters', JSON.stringify(others))
+    return fetch(`${API}/${endpoint}/values?${params}`)
+      .then(res => (res.ok ? res.json() : Promise.reject(new Error(`HTTP ${res.status}`))))
+  }, [endpoint, query, extra, filters])
+
   const reload = useCallback(() => setRefreshKey(k => k + 1), [])
 
-  return { data: result.data, meta: result.meta, search, query, loading, onSearch, onPage, reload, sortField, sortDir, onSort, extra, setFilter }
+  return {
+    data: result.data, meta: result.meta, search, query, loading, listQuery,
+    onSearch, onPage, reload, sortField, sortDir, onSort, setSort, extra, setFilter,
+    filters, setColumnFilter, clearFilters, loadValues,
+  }
+}
+
+// ── Filter menus ──────────────────────────────────────────────────────────────
+// Which filter menu is open on a page, and what it is anchored to. Opening the one
+// that is already open closes it, so the funnel toggles like Excel's dropdown.
+function useFilterMenu() {
+  const [menu, setMenu] = useState(null)   // { field, anchor }
+  const close = useCallback(() => setMenu(null), [])
+  const open = useCallback((field, anchor) => {
+    setMenu(current => (current?.field.key === field.key ? null : { field, anchor }))
+  }, [])
+  return { menu, open, close }
+}
+
+const filterField = c => ({ key: c.key, label: c.label, type: c.filter, sort: c.sort })
+
+// Everything a table needs for filtering: header buttons, the filter bar, the menu.
+// `lineFields` are order-line filters, which have no header of their own.
+function TableFilters({ hook, menu, visible, hidden, lineFields = [] }) {
+  const fields = [...visible, ...hidden].filter(c => c.filter).map(filterField).concat(lineFields)
+  const byKey = Object.fromEntries(fields.map(f => [f.key, f]))
+  const item = f => ({ key: f.key, label: f.label, summary: filterSummary(f.type, hook.filters[f.key]) })
+
+  const groups = [
+    { label: 'Order lines', items: lineFields.map(item) },
+    { label: 'More columns', items: hidden.filter(c => c.filter).map(c => item(filterField(c))) },
+  ]
+  const applied = visible.filter(c => c.filter && hook.filters[c.key]).map(c => item(filterField(c)))
+  const open = menu.menu
+
+  return (
+    <>
+      <FilterBar
+        groups={groups}
+        applied={applied}
+        openKey={open?.field.key}
+        onOpen={(key, el) => menu.open(byKey[key], el)}
+        onRemove={key => hook.setColumnFilter(key, null)}
+        onClearAll={hook.clearFilters}
+      />
+      {open && (
+        <FilterMenu
+          key={open.field.key}
+          anchor={open.anchor}
+          field={open.field}
+          value={hook.filters[open.field.key]}
+          sortDir={open.field.sort && hook.sortField === open.field.sort ? hook.sortDir : null}
+          loadValues={hook.loadValues}
+          onApply={filter => { hook.setColumnFilter(open.field.key, filter); menu.close() }}
+          onSort={dir => { hook.setSort(open.field.sort, dir); menu.close() }}
+          onClose={menu.close}
+        />
+      )}
+    </>
+  )
+}
+
+// Header filter button props for one column (none for columns without a filter)
+function headerFilter(column, hook, menu) {
+  if (!column.filter) return undefined
+  return {
+    active: !!hook.filters[column.key],
+    open: menu.menu?.field.key === column.key,
+    onOpen: el => menu.open(filterField(column), el),
+  }
 }
 
 // ── Table columns ─────────────────────────────────────────────────────────────
 // Display order is array order. `rank` decides what stays visible on narrow screens
 // (1 = always shown); columns that do not fit move into the row's detail panel.
 // render(row, ctx) receives ctx = { q } so searchable fields can highlight matches.
+// `filter` is the column's filter type ('text' | 'number' | 'date' | 'count'); the
+// backend has a matching entry for every key (db.js *_FILTER_FIELDS).
 const EXPAND_W = 40
 
 function QtyPill({ item }) {
@@ -203,50 +318,67 @@ function OrderStatus({ status }) {
 }
 
 const INVENTORY_COLUMNS = [
-  { key: 'name',         label: 'Item Name',   sort: 'name',         rank: 1,  flex: true, min: 150, className: 'cell-strong cell-wrap', render: (i, ctx) => hl(i.name, ctx) },
-  { key: 'category',     label: 'Category',    sort: 'category',     rank: 10, width: 100, render: i => orEmpty(i.category), title: i => i.category },
-  { key: 'description',  label: 'Description', sort: 'description',  rank: 9,  flex: true, min: 130, render: (i, ctx) => hl(i.description, ctx), title: i => i.description },
-  { key: 'partNo',       label: 'Part #',      sort: 'partNo',       rank: 3,  width: 100, className: 'mono', render: (i, ctx) => hl(i.partNo, ctx), title: i => i.partNo },
+  { key: 'name',         label: 'Item Name',   sort: 'name',         filter: 'text',   rank: 1,  flex: true, min: 150, className: 'cell-strong cell-wrap', render: (i, ctx) => hl(i.name, ctx) },
+  { key: 'category',     label: 'Category',    sort: 'category',     filter: 'text',   rank: 10, width: 116, render: i => orEmpty(i.category), title: i => i.category },
+  { key: 'description',  label: 'Description', sort: 'description',  filter: 'text',   rank: 9,  flex: true, min: 130, render: (i, ctx) => hl(i.description, ctx), title: i => i.description },
+  { key: 'partNo',       label: 'Part #',      sort: 'partNo',       filter: 'text',   rank: 3,  width: 100, className: 'mono', render: (i, ctx) => hl(i.partNo, ctx), title: i => i.partNo },
   // The exports carry no currency for sales prices, so none is shown
-  { key: 'salesPrice',   label: 'Sales Price', sort: 'salesPrice',   rank: 8,  width: 96,  align: 'right', render: i => money(i.salesPrice) },
-  { key: 'cost',         label: 'Cost',        sort: 'cost',         rank: 7,  width: 112, align: 'right', render: i => money(i.cost, i.costCurrency), title: i => moneyText(i.cost, i.costCurrency) },
-  { key: 'qtyOnHand',    label: 'Qty On Hand', sort: 'qtyOnHand',    rank: 2,  width: 108, align: 'right', render: i => <QtyPill item={i} /> },
-  { key: 'qtyOnSO',      label: 'On SO',       sort: 'qtyOnSO',      rank: 4,  width: 76,  align: 'right', render: i => i.qtyOnSO },
-  { key: 'qtyOnOrder',   label: 'On PO',       sort: 'qtyOnOrder',   rank: 5,  width: 76,  align: 'right', render: i => i.qtyOnOrder },
-  { key: 'reorderPoint', label: 'Reorder Pt',  sort: 'reorderPoint', rank: 6,  width: 92,  align: 'right', render: i => i.reorderPoint || <Nil /> },
+  { key: 'salesPrice',   label: 'Sales Price', sort: 'salesPrice',   filter: 'number', rank: 8,  width: 120, align: 'right', render: i => money(i.salesPrice) },
+  { key: 'cost',         label: 'Cost',        sort: 'cost',         filter: 'number', rank: 7,  width: 112, align: 'right', render: i => money(i.cost, i.costCurrency), title: i => moneyText(i.cost, i.costCurrency) },
+  { key: 'qtyOnHand',    label: 'Qty On Hand', sort: 'qtyOnHand',    filter: 'number', rank: 2,  width: 132, align: 'right', render: i => <QtyPill item={i} /> },
+  // The unit the item is stocked in; orders can use other units (see the order lines)
+  { key: 'uom',          label: 'U/M',         sort: 'uom',          filter: 'text',   rank: 2.5, width: 84, render: i => orEmpty(i.uom), title: i => i.uom },
+  { key: 'qtyOnSO',      label: 'On SO',       sort: 'qtyOnSO',      filter: 'number', rank: 4,  width: 92,  align: 'right', render: i => i.qtyOnSO },
+  { key: 'qtyOnOrder',   label: 'On PO',       sort: 'qtyOnOrder',   filter: 'number', rank: 5,  width: 92,  align: 'right', render: i => i.qtyOnOrder },
+  { key: 'reorderPoint', label: 'Reorder Pt',  sort: 'reorderPoint', filter: 'number', rank: 6,  width: 124, align: 'right', render: i => i.reorderPoint || <Nil /> },
 ]
 
 const orderNumber = o => o.SOP || o.number
 
+// Status has no column filter: the Open / Closed / All switch above the table is that filter
 const SALES_COLUMNS = [
-  { key: 'number',     label: 'Order #',   sort: 'number',           rank: 1,  width: 96,  className: 'cell-strong mono', render: (o, ctx) => hl(orderNumber(o), ctx), title: orderNumber },
-  { key: 'status',     label: 'Status',    sort: 'status',           rank: 4,  width: 84,  render: o => <OrderStatus status={o.status} /> },
-  { key: 'customer',   label: 'Customer',  sort: 'tdgProject',       rank: 2,  flex: true, min: 144, className: 'cell-strong', render: (o, ctx) => hl(o.tdgProject, ctx), title: o => o.tdgProject },
-  { key: 'date',       label: 'Date',      sort: 'date',             rank: 8,  width: 104, render: o => orEmpty(o.date) },
-  { key: 'shipDate',   label: 'Ship Date', sort: 'shipDate',         rank: 7,  width: 104, render: o => orEmpty(o.ODD) },
-  { key: 'dueDate',    label: 'Due Date',  sort: 'dueDate',          rank: 6,  width: 104, render: o => orEmpty(o.dueDate) },
-  { key: 'currency',   label: 'Currency',  sort: 'currency',         rank: 12, width: 84,  render: o => orEmpty(o.currency) },
-  { key: 'poNumber',   label: 'P.O.#',     sort: 'poNumber',         rank: 9,  width: 96,  render: o => orEmpty(o.po), title: o => o.po },
-  { key: 'via',        label: 'Via',       sort: 'shipMethod',       rank: 11, width: 100, render: o => orEmpty(o.via), title: o => o.via },
-  { key: 'fob',        label: 'FOB',       sort: 'fob',              rank: 13, width: 72,  render: o => orEmpty(o.fob), title: o => o.fob },
-  { key: 'printed',    label: 'Printed',   sort: 'printed',          rank: 14, width: 76,  render: o => orEmpty(o.printed) },
-  { key: 'lines',      label: 'Lines',                               rank: 10, width: 60,  align: 'right', render: o => o.lines?.length ?? 0 },
-  { key: 'total',      label: 'Total',     sort: 'total',            rank: 3,  width: 128, align: 'right', className: 'cell-strong', render: o => money(o.total, o.currency), title: o => moneyText(o.total, o.currency) },
-  { key: 'balance',    label: 'Balance',   sort: 'balanceRemaining', rank: 5,  width: 128, align: 'right', className: 'cell-strong', render: o => money(o.openBalance ?? o.total, o.currency), title: o => moneyText(o.openBalance ?? o.total, o.currency) },
+  { key: 'number',     label: 'Order #',   sort: 'number',           filter: 'text',   rank: 1,  width: 104, className: 'cell-strong mono', render: (o, ctx) => hl(orderNumber(o), ctx), title: orderNumber },
+  { key: 'status',     label: 'Status',    sort: 'status',                             rank: 4,  width: 84,  render: o => <OrderStatus status={o.status} /> },
+  { key: 'customer',   label: 'Customer',  sort: 'tdgProject',       filter: 'text',   rank: 2,  flex: true, min: 144, className: 'cell-strong', render: (o, ctx) => hl(o.tdgProject, ctx), title: o => o.tdgProject },
+  { key: 'date',       label: 'Date',      sort: 'date',             filter: 'date',   rank: 8,  width: 104, render: o => orEmpty(o.date) },
+  { key: 'shipDate',   label: 'Ship Date', sort: 'shipDate',         filter: 'date',   rank: 7,  width: 116, render: o => orEmpty(o.ODD) },
+  { key: 'dueDate',    label: 'Due Date',  sort: 'dueDate',          filter: 'date',   rank: 6,  width: 116, render: o => orEmpty(o.dueDate) },
+  { key: 'currency',   label: 'Currency',  sort: 'currency',         filter: 'text',   rank: 12, width: 112, render: o => orEmpty(o.currency) },
+  { key: 'poNumber',   label: 'P.O.#',     sort: 'poNumber',         filter: 'text',   rank: 9,  width: 96,  render: o => orEmpty(o.po), title: o => o.po },
+  { key: 'via',        label: 'Via',       sort: 'shipMethod',       filter: 'text',   rank: 11, width: 100, render: o => orEmpty(o.via), title: o => o.via },
+  { key: 'fob',        label: 'FOB',       sort: 'fob',              filter: 'text',   rank: 13, width: 84,  render: o => orEmpty(o.fob), title: o => o.fob },
+  { key: 'printed',    label: 'Printed',   sort: 'printed',          filter: 'text',   rank: 14, width: 104, render: o => orEmpty(o.printed) },
+  { key: 'lines',      label: 'Lines',                               filter: 'count',  rank: 10, width: 80,  align: 'right', render: o => o.lines?.length ?? 0 },
+  { key: 'total',      label: 'Total',     sort: 'total',            filter: 'number', rank: 3,  width: 128, align: 'right', className: 'cell-strong', render: o => money(o.total, o.currency), title: o => moneyText(o.total, o.currency) },
+  { key: 'balance',    label: 'Balance',   sort: 'balanceRemaining', filter: 'number', rank: 5,  width: 128, align: 'right', className: 'cell-strong', render: o => money(o.openBalance ?? o.total, o.currency), title: o => moneyText(o.openBalance ?? o.total, o.currency) },
 ]
 
 // Also used for TDG purchase orders: same document shape, same columns
 const PURCHASE_COLUMNS = [
-  { key: 'number',   label: 'Order #',  sort: 'number',      rank: 1,  width: 96,  className: 'cell-strong mono', render: (o, ctx) => hl(orderNumber(o), ctx), title: orderNumber },
-  { key: 'status',   label: 'Status',   sort: 'status',      rank: 4,  width: 84,  render: o => <OrderStatus status={o.status} /> },
-  { key: 'vendor',   label: 'Vendor',   sort: 'vendor',      rank: 2,  flex: true, min: 144, className: 'cell-strong', render: (o, ctx) => hl(o.vendor, ctx), title: o => o.vendor },
-  { key: 'date',     label: 'Date',     sort: 'date',        rank: 6,  width: 104, render: o => orEmpty(o.date) },
-  { key: 'dueDate',  label: 'Expected', sort: 'dueDate',     rank: 5,  width: 104, render: o => orEmpty(o.dueDate) },
-  { key: 'currency', label: 'Currency', sort: 'currency',    rank: 10, width: 84,  render: o => orEmpty(o.currency) },
-  { key: 'terms',    label: 'Terms',    sort: 'terms',       rank: 8,  width: 88,  render: o => orEmpty(o.terms), title: o => o.terms },
-  { key: 'shipTo',   label: 'Ship To',  sort: 'shipToAddr2', rank: 9,  width: 140, render: o => orEmpty(o.shipToAddr2), title: o => o.shipToAddr2 },
-  { key: 'lines',    label: 'Lines',                         rank: 7,  width: 60,  align: 'right', render: o => o.lines?.length ?? 0 },
-  { key: 'total',    label: 'Total',    sort: 'total',       rank: 3,  width: 128, align: 'right', className: 'cell-strong', render: o => money(o.total, o.currency), title: o => moneyText(o.total, o.currency) },
+  { key: 'number',   label: 'Order #',  sort: 'number',      filter: 'text',   rank: 1,  width: 104, className: 'cell-strong mono', render: (o, ctx) => hl(orderNumber(o), ctx), title: orderNumber },
+  { key: 'status',   label: 'Status',   sort: 'status',                        rank: 4,  width: 84,  render: o => <OrderStatus status={o.status} /> },
+  { key: 'vendor',   label: 'Vendor',   sort: 'vendor',      filter: 'text',   rank: 2,  flex: true, min: 144, className: 'cell-strong', render: (o, ctx) => hl(o.vendor, ctx), title: o => o.vendor },
+  { key: 'date',     label: 'Date',     sort: 'date',        filter: 'date',   rank: 6,  width: 104, render: o => orEmpty(o.date) },
+  { key: 'dueDate',  label: 'Expected', sort: 'dueDate',     filter: 'date',   rank: 5,  width: 116, render: o => orEmpty(o.dueDate) },
+  { key: 'currency', label: 'Currency', sort: 'currency',    filter: 'text',   rank: 10, width: 112, render: o => orEmpty(o.currency) },
+  { key: 'terms',    label: 'Terms',    sort: 'terms',       filter: 'text',   rank: 8,  width: 96,  render: o => orEmpty(o.terms), title: o => o.terms },
+  { key: 'shipTo',   label: 'Ship To',  sort: 'shipToAddr2', filter: 'text',   rank: 9,  width: 140, render: o => orEmpty(o.shipToAddr2), title: o => o.shipToAddr2 },
+  { key: 'lines',    label: 'Lines',                         filter: 'count',  rank: 7,  width: 80,  align: 'right', render: o => o.lines?.length ?? 0 },
+  { key: 'total',    label: 'Total',    sort: 'total',       filter: 'number', rank: 3,  width: 128, align: 'right', className: 'cell-strong', render: o => money(o.total, o.currency), title: o => moneyText(o.total, o.currency) },
+]
+
+// Filters on order lines: an order is shown when one of its lines matches all of them,
+// and its expanded detail then lists only those matching lines. `prop` is the line field.
+const SALES_LINE_FILTERS = [
+  { key: 'line.sku',      label: 'SKU',       type: 'text', prop: 'tdgItemNo' },
+  { key: 'line.item',     label: 'Item',      type: 'text', prop: 'item' },
+  { key: 'line.uom',      label: 'U/M',       type: 'text', prop: 'unitOfMeasure' },
+  { key: 'line.prgmCont', label: 'PRGM/CONT', type: 'text', prop: 'prgmCont' },
+]
+const PURCHASE_LINE_FILTERS = [
+  { key: 'line.mfgrPartNo', label: 'MFGR PN#', type: 'text', prop: 'mfgrPartNo' },
+  { key: 'line.item',       label: 'Item',     type: 'text', prop: 'item' },
+  { key: 'line.uom',        label: 'U/M',      type: 'text', prop: 'unitOfMeasure' },
 ]
 
 const backorderedClass = l => (l.backordered > 0 ? 'text-alert' : '')
@@ -263,7 +395,7 @@ const SALES_LINE_COLUMNS = [
   { key: 'description', label: 'Description',  flex: true, min: 140, render: l => orEmpty(l.description), title: l => l.description },
   { key: 'prgmCont',    label: 'PRGM/CONT',    width: 104, render: l => orEmpty(l.prgmCont), title: l => l.prgmCont },
   { key: 'ploc',        label: 'PLOC',         width: 60,  render: l => orEmpty(l.ploc) },
-  { key: 'um',          label: 'U/M',          width: 52,  render: l => orEmpty(l.unitOfMeasure) },
+  { key: 'um',          label: 'U/M',          width: 64,  render: l => orEmpty(l.unitOfMeasure) },
   { key: 'qty',         label: 'Qty',          width: 56,  align: 'right', render: l => l.qty },
   { key: 'invoiced',    label: 'Invoiced',     width: 76,  align: 'right', render: l => l.invoiced ?? 0 },
   { key: 'backordered', label: 'Backordered',  width: 100, align: 'right', cellClass: backorderedClass, render: l => l.backordered ?? 0 },
@@ -275,7 +407,7 @@ const PURCHASE_LINE_COLUMNS = [
   { key: 'mfgrPartNo',  label: 'MFGR PN#',    width: 112, className: 'mono', render: (l, ctx) => hl(l.mfgrPartNo, ctx), title: l => l.mfgrPartNo },
   { key: 'item',        label: 'Item',        flex: true, min: 120, className: 'cell-strong', render: (l, ctx) => hl(l.item, ctx), title: l => l.item },
   { key: 'description', label: 'Description', flex: true, min: 140, render: l => orEmpty(l.description), title: l => l.description },
-  { key: 'um',          label: 'U/M',         width: 52,  render: l => orEmpty(l.unitOfMeasure) },
+  { key: 'um',          label: 'U/M',         width: 64,  render: l => orEmpty(l.unitOfMeasure) },
   { key: 'qty',         label: 'Qty',         width: 56,  align: 'right', render: l => l.qty },
   { key: 'received',    label: 'Received',    width: 80,  align: 'right', render: l => l.received ?? 0 },
   { key: 'backordered', label: 'Backordered', width: 100, align: 'right', cellClass: backorderedClass, render: l => l.backordered ?? 0 },
@@ -298,10 +430,13 @@ function ExpandAllButton({ allExpanded, onClick }) {
 // ── Inventory page ────────────────────────────────────────────────────────────
 function InventoryPage({ totalCount, lastSync, notices, onRefresh }) {
   // Passing lastSync as the version reloads the table when an import completes
-  const { data: items, meta, search, query, loading, onSearch, onPage, reload, sortField, sortDir, onSort } = usePagedData('inventory', { version: lastSync })
+  const hook = usePagedData('inventory', { version: lastSync })
+  const { data: items, meta, search, query, loading, onSearch, onPage, reload, sortField, sortDir, onSort } = hook
+  const menu = useFilterMenu()
   const [expanded, setExpanded] = useState(new Set())
   const scrollRef = useRef(null)
   const tableWidth = useElementWidth(scrollRef) || fallbackWidth()
+  const filtered = hasFilters(hook.filters)
 
   function toggle(id) {
     setExpanded(prev => { const n = new Set(prev); n.has(id) ? n.delete(id) : n.add(id); return n })
@@ -330,18 +465,24 @@ function InventoryPage({ totalCount, lastSync, notices, onRefresh }) {
     <div className="page">
       <PageHeader
         title="Inventory"
-        meta={query ? plural(meta.total, 'match', 'matches') : plural(meta.total, 'item', 'items')}
+        meta={query || filtered ? plural(meta.total, 'match', 'matches') : plural(meta.total, 'item', 'items')}
         loading={loading}
-        search={
+        search={<>
           <SearchField
             value={search}
             onChange={onSearch}
             placeholder="Search by item name, description or part number"
           />
-        }
+          <TableFilters hook={hook} menu={menu} visible={visible} hidden={hidden} />
+        </>}
         actions={<>
           {expandableIds.length > 0 && <ExpandAllButton allExpanded={allExpanded} onClick={toggleAll} />}
-          <a href={`${API}/inventory/export`} download className="btn btn--secondary">
+          <a
+            href={`${API}/inventory/export${hook.listQuery ? `?${hook.listQuery}` : ''}`}
+            download
+            className="btn btn--secondary"
+            title={query || filtered ? 'Exports the rows that match your search and filters' : 'Exports every item'}
+          >
             <DownloadSimpleIcon />
             Export CSV
           </a>
@@ -357,7 +498,7 @@ function InventoryPage({ totalCount, lastSync, notices, onRefresh }) {
           <thead>
             <tr>
               <th className="col-expand"><span className="sr-only">Details</span></th>
-              {visible.map(c => <ColumnHeader key={c.key} column={c} sort={sort} />)}
+              {visible.map(c => <ColumnHeader key={c.key} column={c} sort={sort} filter={headerFilter(c, hook, menu)} />)}
             </tr>
           </thead>
           <tbody>
@@ -366,8 +507,10 @@ function InventoryPage({ totalCount, lastSync, notices, onRefresh }) {
                 <EmptyRow
                   cols={colCount}
                   icon={PackageIcon}
-                  title={totalCount === 0 ? 'No inventory yet' : 'No items match your search'}
-                  text={totalCount === 0 ? 'Import the Optima sheets to load inventory.' : 'Try a different item name, description or part number.'}
+                  title={totalCount === 0 ? 'No inventory yet' : filtered ? 'No items match these filters' : 'No items match your search'}
+                  text={totalCount === 0
+                    ? 'Import the Optima sheets to load inventory.'
+                    : filtered ? 'Change or clear the filters above.' : 'Try a different item name, description or part number.'}
                 />
               )
             ) : items.map(i => {
@@ -438,6 +581,10 @@ function OrdersPage({ subTab, notices, onRefresh, lastSync }) {
 
   const isSales = subTab === 'sales'
   const hook = isSales ? soHook : poHook
+  const menu = useFilterMenu()
+  const lineFilters = isSales ? SALES_LINE_FILTERS : PURCHASE_LINE_FILTERS
+  const activeLineFilters = lineFilters.filter(f => hook.filters[f.key])
+  const filtered = hasFilters(hook.filters)
   const title   = ORDER_TITLES[subTab]
   const placeholder = isSales
     ? 'Search by order #, customer, fixture, item, or cust item #'
@@ -471,7 +618,7 @@ function OrdersPage({ subTab, notices, onRefresh, lastSync }) {
   }
 
   const total = hook.meta.total
-  const headerMeta = hook.query
+  const headerMeta = hook.query || filtered
     ? plural(total, 'match', 'matches')
     : statusFilter === 'all'
       ? plural(total, 'order', 'orders')
@@ -483,7 +630,10 @@ function OrdersPage({ subTab, notices, onRefresh, lastSync }) {
         title={title}
         meta={headerMeta}
         loading={hook.loading}
-        search={<SearchField value={hook.search} onChange={hook.onSearch} placeholder={placeholder} />}
+        search={<>
+          <SearchField value={hook.search} onChange={hook.onSearch} placeholder={placeholder} />
+          <TableFilters hook={hook} menu={menu} visible={visible} hidden={hidden} lineFields={lineFilters} />
+        </>}
         actions={<>
           {expandableIds.length > 0 && <ExpandAllButton allExpanded={allExpanded} onClick={toggleAll} />}
           <Segmented
@@ -504,7 +654,7 @@ function OrdersPage({ subTab, notices, onRefresh, lastSync }) {
           <thead>
             <tr>
               <th className="col-expand"><span className="sr-only">Details</span></th>
-              {visible.map(c => <ColumnHeader key={c.key} column={c} sort={sort} />)}
+              {visible.map(c => <ColumnHeader key={c.key} column={c} sort={sort} filter={headerFilter(c, hook, menu)} />)}
             </tr>
           </thead>
           <tbody>
@@ -513,8 +663,10 @@ function OrdersPage({ subTab, notices, onRefresh, lastSync }) {
                 <EmptyRow
                   cols={colCount}
                   icon={isSales ? ReceiptIcon : TruckIcon}
-                  title={hook.query ? 'No matching orders' : `No ${statusFilter === 'all' ? '' : `${statusFilter} `}${title.toLowerCase()}`}
-                  text={hook.query ? 'Try a different order number, name or item.' : 'Nothing in the database for this filter.'}
+                  title={hook.query || filtered ? 'No matching orders' : `No ${statusFilter === 'all' ? '' : `${statusFilter} `}${title.toLowerCase()}`}
+                  text={filtered
+                    ? `No ${statusFilter === 'all' ? '' : `${statusFilter} `}orders match these filters. Change or clear them, or try All.`
+                    : hook.query ? 'Try a different order number, name or item.' : 'Nothing in the database for this filter.'}
                 />
               )
             ) : hook.data.map(order => {
@@ -523,6 +675,11 @@ function OrdersPage({ subTab, notices, onRefresh, lastSync }) {
                 ? [['Customer code', order.customer], ['Comments', order.comments], ['Memo', order.memo]]
                 : [['PROJ/CUST', order.projCust], ['CONF', order.conf], ['Buyer', order.buyer], ['Comments', order.comments]]
               ).filter(([, v]) => v).map(([label, value]) => ({ key: label, label, value }))
+              const allLines = order.lines || []
+              // With line filters on, the detail lists only the lines that matched them
+              const lines = activeLineFilters.length
+                ? allLines.filter(l => activeLineFilters.every(f => passesText(hook.filters[f.key], l[f.prop])))
+                : allLines
               return (
                 <Fragment key={order.id}>
                   <tr className={`row is-clickable${isOpen ? ' is-open' : ''}`} onClick={() => toggle(order.id)}>
@@ -536,17 +693,24 @@ function OrdersPage({ subTab, notices, onRefresh, lastSync }) {
                       <td colSpan={colCount}>
                         <div className="detail">
                           <DetailFields fields={[...hiddenFields(hidden, order, ctx), ...extra]} />
-                          {!order.lines?.length ? (
+                          {!allLines.length ? (
                             <p className="detail__empty">No line items</p>
                           ) : (
-                            <LineItems
-                              rows={order.lines.map(l => ({ ...l, currency: order.currency }))}
-                              columns={lineColumns}
-                              width={detailWidth}
-                              titleKey="item"
-                              amountKey="amount"
-                              ctx={ctx}
-                            />
+                            <>
+                              {lines.length < allLines.length && (
+                                <p className="detail__title">
+                                  Showing {lines.length} of {plural(allLines.length, 'line', 'lines')}: the ones that match the order line filters
+                                </p>
+                              )}
+                              <LineItems
+                                rows={lines.map(l => ({ ...l, currency: order.currency }))}
+                                columns={lineColumns}
+                                width={detailWidth}
+                                titleKey="item"
+                                amountKey="amount"
+                                ctx={ctx}
+                              />
+                            </>
                           )}
                         </div>
                       </td>

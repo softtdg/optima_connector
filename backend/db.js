@@ -399,7 +399,7 @@ async function setMeta(id, settingVal) {
 // value is the actual field name stored in Mongo (kept separate since a few
 // frontend column accessors don't line up 1:1 with the stored doc's field names).
 const INVENTORY_SORT_FIELDS = {
-  name: 'name', category: 'category', description: 'description', partNo: 'partNo',
+  name: 'name', category: 'category', description: 'description', partNo: 'partNo', uom: 'uom',
   salesPrice: 'salesPrice', cost: 'cost', avgCost: 'avgCost', qtyOnHand: 'qtyOnHand',
   qtyOnSO: 'qtyOnSO', qtyOnOrder: 'qtyOnOrder', reorderPoint: 'reorderPoint'
 };
@@ -414,25 +414,192 @@ const PURCHASE_ORDER_SORT_FIELDS = {
 };
 
 function buildSort(sort, dir, fieldMap, fallback) {
-  const field = fieldMap[sort];
+  const field = Object.hasOwn(fieldMap, sort) ? fieldMap[sort] : null;
   if (!field) return fallback;
   return { [field]: dir === 'desc' ? -1 : 1 };
 }
 
-async function getInventory(page, limit, q, sort, dir) {
+// ── Column filters ────────────────────────────────────────────────────────────
+// Each table sends its Excel-style column filters as filters=<json>, keyed by the
+// frontend column key. A key is only used if it is in that table's map, which names
+// the stored field and how it compares:
+//   text   { in: [...] } or { nin: [...] }; null stands for blank
+//   number { min, max } (either may be left out)
+//   date   { min, max } as YYYY-MM-DD strings, which is how dates are stored
+//   count  { min, max } on the number of lines in the order
+// line: true fields live on the order lines. An order matches when ONE of its lines
+// matches every line filter, so "Item X" + "U/M ROLL" means X bought by the roll.
+const INVENTORY_FILTER_FIELDS = {
+  name:         { field: 'name',         type: 'text' },
+  category:     { field: 'category',     type: 'text' },
+  description:  { field: 'description',  type: 'text' },
+  partNo:       { field: 'partNo',       type: 'text' },
+  uom:          { field: 'uom',          type: 'text' },
+  salesPrice:   { field: 'salesPrice',   type: 'number' },
+  cost:         { field: 'cost',         type: 'number' },
+  qtyOnHand:    { field: 'qtyOnHand',    type: 'number' },
+  qtyOnSO:      { field: 'qtyOnSO',      type: 'number' },
+  qtyOnOrder:   { field: 'qtyOnOrder',   type: 'number' },
+  reorderPoint: { field: 'reorderPoint', type: 'number' }
+};
+const SALES_ORDER_FILTER_FIELDS = {
+  number:          { field: 'SOP',           type: 'text' },
+  customer:        { field: 'tdgProject',    type: 'text' },
+  date:            { field: 'date',          type: 'date' },
+  shipDate:        { field: 'ODD',           type: 'date' },
+  dueDate:         { field: 'dueDate',       type: 'date' },
+  currency:        { field: 'currency',      type: 'text' },
+  poNumber:        { field: 'po',            type: 'text' },
+  via:             { field: 'via',           type: 'text' },
+  fob:             { field: 'fob',           type: 'text' },
+  printed:         { field: 'printed',       type: 'text' },
+  lines:           { field: 'lines',         type: 'count' },
+  total:           { field: 'total',         type: 'number' },
+  balance:         { field: 'openBalance',   type: 'number' },
+  'line.sku':      { field: 'tdgItemNo',     type: 'text', line: true },
+  'line.item':     { field: 'item',          type: 'text', line: true },
+  'line.uom':      { field: 'unitOfMeasure', type: 'text', line: true },
+  'line.prgmCont': { field: 'prgmCont',      type: 'text', line: true }
+};
+const PURCHASE_ORDER_FILTER_FIELDS = {
+  number:            { field: 'number',        type: 'text' },
+  vendor:            { field: 'vendor',        type: 'text' },
+  date:              { field: 'date',          type: 'date' },
+  dueDate:           { field: 'dueDate',       type: 'date' },
+  currency:          { field: 'currency',      type: 'text' },
+  terms:             { field: 'terms',         type: 'text' },
+  shipTo:            { field: 'shipToAddr2',   type: 'text' },
+  lines:             { field: 'lines',         type: 'count' },
+  total:             { field: 'total',         type: 'number' },
+  'line.mfgrPartNo': { field: 'mfgrPartNo',    type: 'text', line: true },
+  'line.item':       { field: 'item',          type: 'text', line: true },
+  'line.uom':        { field: 'unitOfMeasure', type: 'text', line: true }
+};
+
+const MAX_FILTER_VALUES = 5000;
+const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/;
+
+// Unknown keys and malformed values are dropped rather than rejected: a stale
+// browser tab sending an old filter should still get a table back.
+function parseFilters(raw, fieldMap) {
+  if (typeof raw !== 'string' || !raw) return {};
+  let input;
+  try { input = JSON.parse(raw); } catch { return {}; }
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return {};
+
+  const out = {};
+  for (const [key, spec] of Object.entries(input)) {
+    if (!Object.hasOwn(fieldMap, key) || !spec || typeof spec !== 'object') continue;
+    const def = fieldMap[key];
+    if (def.type === 'text') {
+      const op = Array.isArray(spec.in) ? 'in' : Array.isArray(spec.nin) ? 'nin' : null;
+      if (!op) continue;
+      const values = spec[op].slice(0, MAX_FILTER_VALUES).map(v => (v == null || v === '' ? null : String(v)));
+      out[key] = { def, op, values };
+    } else {
+      const valid = def.type === 'date'
+        ? v => typeof v === 'string' && ISO_DATE.test(v)
+        : v => typeof v === 'number' && Number.isFinite(v);
+      const min = valid(spec.min) ? spec.min : undefined;
+      const max = valid(spec.max) ? spec.max : undefined;
+      if (min === undefined && max === undefined) continue;
+      out[key] = { def, min, max };
+    }
+  }
+  return out;
+}
+
+function fieldCondition(f) {
+  if (f.def.type === 'text') {
+    // A blank is stored as null, '' or a missing field: one "(Blanks)" choice covers all three
+    const list = f.values.includes(null) ? [...f.values.filter(v => v !== null), null, ''] : f.values;
+    return f.op === 'in' ? { $in: list } : { $nin: list };
+  }
+  const cond = {};
+  if (f.min !== undefined) cond.$gte = f.min;
+  if (f.max !== undefined) cond.$lte = f.max;
+  return cond;
+}
+
+function lineCountCondition(f) {
+  const size = { $size: { $ifNull: [`$${f.def.field}`, []] } };
+  const parts = [];
+  if (f.min !== undefined) parts.push({ $gte: [size, f.min] });
+  if (f.max !== undefined) parts.push({ $lte: [size, f.max] });
+  return { $expr: { $and: parts } };
+}
+
+// skipKey leaves one column's own filter out, so its value list still offers the
+// values that filter removed (Excel behaves the same way)
+function filterClauses(filters, skipKey) {
+  const clauses = [];
+  const line = {};
+  for (const [key, f] of Object.entries(filters)) {
+    if (key === skipKey) continue;
+    if (f.def.line) line[f.def.field] = fieldCondition(f);
+    else if (f.def.type === 'count') clauses.push(lineCountCondition(f));
+    else clauses.push({ [f.def.field]: fieldCondition(f) });
+  }
+  if (Object.keys(line).length) clauses.push({ lines: { $elemMatch: line } });
+  return { clauses, line };
+}
+
+function filterableTextColumn(fieldMap, column) {
+  if (!Object.hasOwn(fieldMap, column) || fieldMap[column].type !== 'text') {
+    const err = new Error(`No value list for column "${column}"`);
+    err.status = 400;
+    throw err;
+  }
+  return fieldMap[column];
+}
+
+// The checkbox list for one text column: every value still possible under the other
+// filters, with how many rows (orders, for line fields) carry it. Blanks sort last.
+async function distinctValues(collectionName, match, def, lineFilters) {
+  const pipeline = [{ $match: match }];
+  if (def.line) {
+    pipeline.push({ $unwind: '$lines' });
+    // Only lines that pass the other line filters, matching the one-line rule above
+    const lineConds = Object.entries(lineFilters).map(([field, cond]) => ({ [`lines.${field}`]: cond }));
+    if (lineConds.length) pipeline.push({ $match: { $and: lineConds } });
+    pipeline.push(
+      { $group: { _id: { value: `$lines.${def.field}`, doc: '$_id' } } },
+      { $group: { _id: '$_id.value', count: { $sum: 1 } } }
+    );
+  } else {
+    pipeline.push({ $group: { _id: `$${def.field}`, count: { $sum: 1 } } });
+  }
+  const rows = await db.collection(collectionName).aggregate(pipeline).toArray();
+
+  const counts = new Map();
+  for (const { _id, count } of rows) {
+    const value = _id == null || _id === '' ? null : String(_id);
+    counts.set(value, (counts.get(value) || 0) + count);
+  }
+  const values = [...counts]
+    .map(([value, count]) => ({ value, count }))
+    .sort((a, b) => (a.value === null) - (b.value === null)
+      || (a.value ?? '').localeCompare(b.value ?? '', 'en', { numeric: true, sensitivity: 'base' }));
+  return { values: values.slice(0, MAX_FILTER_VALUES), truncated: values.length > MAX_FILTER_VALUES };
+}
+
+function inventoryMatch(q, filters, skipKey) {
   // Exclude records with no item name — this collection may also hold non-inventory
   // data (e.g. consignment imports) that shouldn't appear in the dashboard table
-  const hasName = { name: { $nin: [null, ''] } };
-  const filter = q ? {
-    $and: [
-      hasName,
-      { $or: [
-        { name:        { $regex: escapeRegex(q), $options: 'i' } },
-        { description: { $regex: escapeRegex(q), $options: 'i' } },
-        { partNo:      { $regex: escapeRegex(q), $options: 'i' } }
-      ] }
+  const clauses = [{ name: { $nin: [null, ''] } }];
+  if (q) clauses.push({
+    $or: [
+      { name:        { $regex: escapeRegex(q), $options: 'i' } },
+      { description: { $regex: escapeRegex(q), $options: 'i' } },
+      { partNo:      { $regex: escapeRegex(q), $options: 'i' } }
     ]
-  } : hasName;
+  });
+  const { clauses: filterParts, line } = filterClauses(filters, skipKey);
+  return { match: { $and: [...clauses, ...filterParts] }, line };
+}
+
+async function getInventory(page, limit, q, sort, dir, filtersRaw) {
+  const { match: filter } = inventoryMatch(q, parseFilters(filtersRaw, INVENTORY_FILTER_FIELDS));
   const sortSpec = buildSort(sort, dir, INVENTORY_SORT_FIELDS, { name: 1 });
 
   const skip = (page - 1) * limit;
@@ -447,15 +614,23 @@ async function getInventory(page, limit, q, sort, dir) {
   return { data, total, page, pages: Math.ceil(total / limit) || 1, limit };
 }
 
-async function getAllInventoryForExport() {
+// The CSV export follows whatever search, column filters and sort the table shows
+async function getAllInventoryForExport(q = '', sort = '', dir = 'asc', filtersRaw = '') {
+  const { match } = inventoryMatch(q, parseFilters(filtersRaw, INVENTORY_FILTER_FIELDS));
   const items = await db.collection(INVENTORY_COLLECTION)
-    .find({ name: { $nin: [null, ''] } })
-    .sort({ name: 1 })
+    .find(match)
+    .sort(buildSort(sort, dir, INVENTORY_SORT_FIELDS, { name: 1 }))
     .toArray();
   return items.map(({ _id, sites = [], ...rest }) => enrichInventoryDoc({ id: _id, ...rest, sites }));
 }
 
-async function getSalesOrders(page, limit, q, sort, dir, status) {
+async function getInventoryValues(column, q, filtersRaw) {
+  const def = filterableTextColumn(INVENTORY_FILTER_FIELDS, column);
+  const { match, line } = inventoryMatch(q, parseFilters(filtersRaw, INVENTORY_FILTER_FIELDS), column);
+  return distinctValues(INVENTORY_COLLECTION, match, def, line);
+}
+
+function salesOrderMatch(q, status, filters, skipKey) {
   const clauses = [];
   if (status === 'open' || status === 'closed') clauses.push({ status });
   if (q) clauses.push({
@@ -467,7 +642,13 @@ async function getSalesOrders(page, limit, q, sort, dir, status) {
       { 'lines.custItemNo': { $regex: escapeRegex(q), $options: 'i' } }
     ]
   });
-  const filter = clauses.length === 0 ? {} : clauses.length === 1 ? clauses[0] : { $and: clauses };
+  const { clauses: filterParts, line } = filterClauses(filters, skipKey);
+  const all = [...clauses, ...filterParts];
+  return { match: all.length ? { $and: all } : {}, line };
+}
+
+async function getSalesOrders(page, limit, q, sort, dir, status, filtersRaw) {
+  const { match: filter } = salesOrderMatch(q, status, parseFilters(filtersRaw, SALES_ORDER_FILTER_FIELDS));
   const sortSpec = buildSort(sort, dir, SALES_ORDER_SORT_FIELDS, { date: -1, SOP: -1 });
 
   const skip = (page - 1) * limit;
@@ -480,9 +661,13 @@ async function getSalesOrders(page, limit, q, sort, dir, status) {
   return { data, total, page, pages: Math.ceil(total / limit) || 1, limit };
 }
 
-// tdg_po mirrors the purchase_orders shape exactly, so both are served by one
-// query — only the collection differs.
-async function queryPurchaseOrders(collectionName, page, limit, q, sort, dir, status) {
+async function getSalesOrderValues(column, q, status, filtersRaw) {
+  const def = filterableTextColumn(SALES_ORDER_FILTER_FIELDS, column);
+  const { match, line } = salesOrderMatch(q, status, parseFilters(filtersRaw, SALES_ORDER_FILTER_FIELDS), column);
+  return distinctValues('sales_orders', match, def, line);
+}
+
+function purchaseOrderMatch(q, status, filters, skipKey) {
   const clauses = [];
   if (status === 'open' || status === 'closed') clauses.push({ status });
   if (q) clauses.push({
@@ -493,7 +678,15 @@ async function queryPurchaseOrders(collectionName, page, limit, q, sort, dir, st
       { 'lines.mfgrPartNo': { $regex: escapeRegex(q), $options: 'i' } }
     ]
   });
-  const filter = clauses.length === 0 ? {} : clauses.length === 1 ? clauses[0] : { $and: clauses };
+  const { clauses: filterParts, line } = filterClauses(filters, skipKey);
+  const all = [...clauses, ...filterParts];
+  return { match: all.length ? { $and: all } : {}, line };
+}
+
+// tdg_po mirrors the purchase_orders shape exactly, so both are served by one
+// query — only the collection differs.
+async function queryPurchaseOrders(collectionName, page, limit, q, sort, dir, status, filtersRaw) {
+  const { match: filter } = purchaseOrderMatch(q, status, parseFilters(filtersRaw, PURCHASE_ORDER_FILTER_FIELDS));
   const sortSpec = buildSort(sort, dir, PURCHASE_ORDER_SORT_FIELDS, { date: -1, number: -1 });
 
   const skip = (page - 1) * limit;
@@ -506,11 +699,17 @@ async function queryPurchaseOrders(collectionName, page, limit, q, sort, dir, st
   return { data, total, page, pages: Math.ceil(total / limit) || 1, limit };
 }
 
-const getPurchaseOrders = (page, limit, q, sort, dir, status) =>
-  queryPurchaseOrders('purchase_orders', page, limit, q, sort, dir, status);
+const getPurchaseOrders = (page, limit, q, sort, dir, status, filtersRaw) =>
+  queryPurchaseOrders('purchase_orders', page, limit, q, sort, dir, status, filtersRaw);
 
-const getTdgPurchaseOrders = (page, limit, q, sort, dir, status) =>
-  queryPurchaseOrders(TDG_PO_COLLECTION, page, limit, q, sort, dir, status);
+const getTdgPurchaseOrders = (page, limit, q, sort, dir, status, filtersRaw) =>
+  queryPurchaseOrders(TDG_PO_COLLECTION, page, limit, q, sort, dir, status, filtersRaw);
+
+async function getPurchaseOrderValues(column, q, status, filtersRaw) {
+  const def = filterableTextColumn(PURCHASE_ORDER_FILTER_FIELDS, column);
+  const { match, line } = purchaseOrderMatch(q, status, parseFilters(filtersRaw, PURCHASE_ORDER_FILTER_FIELDS), column);
+  return distinctValues('purchase_orders', match, def, line);
+}
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 // Search text is user input and goes straight into $regex — escape it so the term
@@ -595,8 +794,11 @@ module.exports = {
   getMeta,
   setMeta,
   getInventory,
+  getInventoryValues,
   getAllInventoryForExport,
   getSalesOrders,
+  getSalesOrderValues,
   getPurchaseOrders,
+  getPurchaseOrderValues,
   getTdgPurchaseOrders
 };

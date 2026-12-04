@@ -507,6 +507,171 @@ th.num .th-btn__icon { left: auto; right: calc(100% - 4px); }
 .th-btn:focus-visible .th-btn__icon,
 .th-btn.is-active .th-btn__icon { opacity: 1; }
 
+/* Header with a filter: the label sorts, the funnel (far right, as in Excel) filters.
+   Number columns keep label and funnel together on the right, over their figures. */
+.th-cell { display: flex; align-items: center; min-width: 0; }
+th.num .th-cell { justify-content: flex-end; }
+.th-cell > .th-btn { min-width: 0; margin-right: 8px; } /* room for the sort arrow */
+th.num .th-cell > .th-btn { margin-right: 2px; }
+.th-label { min-width: 0; margin-right: 4px; overflow: hidden; text-overflow: ellipsis; }
+.th-filter {
+  display: inline-grid;
+  place-items: center;
+  flex-shrink: 0;
+  width: 20px;
+  height: 20px;
+  margin-left: auto;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  background: none;
+  color: var(--text-3);
+  opacity: 0.55;
+  transition: opacity var(--dur-fast), background var(--dur-fast), color var(--dur-fast);
+}
+th.num .th-filter { margin-left: 0; }
+th:hover .th-filter,
+.th-filter:focus-visible,
+.th-filter.is-open { opacity: 1; }
+.th-filter:hover,
+.th-filter.is-open { background: var(--hover); color: var(--text); }
+.th-filter.is-active { opacity: 1; background: var(--accent-soft); color: var(--accent-text); }
+
+/* ── Filter menu (one column's filter, opened from its funnel or chip) ─────── */
+.filter-menu {
+  position: fixed;
+  z-index: 45;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--raised);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-lg);
+  color: var(--text);
+  font-size: 13px;
+  animation: menu-in 140ms var(--ease-out);
+}
+@keyframes menu-in { from { opacity: 0; transform: translateY(-4px); } }
+
+.filter-menu__sort { display: flex; flex-direction: column; padding: 6px; border-bottom: 1px solid var(--border); }
+.filter-menu__sort-btn {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 30px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: none;
+  color: var(--text-2);
+  font-size: 12.5px;
+  text-align: left;
+}
+.filter-menu__sort-btn:hover { background: var(--hover); color: var(--text); }
+.filter-menu__sort-btn.is-active { color: var(--accent-text); font-weight: 600; }
+
+.filter-menu__form { display: flex; flex: 1; flex-direction: column; min-height: 0; }
+.filter-menu__body { display: flex; flex: 1; flex-direction: column; gap: 8px; min-height: 0; padding: 10px; overflow: hidden; }
+.filter-menu__search { position: relative; display: flex; align-items: center; flex-shrink: 0; }
+.filter-menu__search svg { position: absolute; left: 10px; color: var(--text-3); pointer-events: none; }
+.filter-menu__search .input { height: 32px; padding-left: 32px; }
+.filter-menu__search .input::-webkit-search-cancel-button { cursor: pointer; }
+
+.filter-menu__list {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  max-height: 260px;
+  padding: 3px;
+  overflow-y: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+.filter-menu__option {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 8px;
+  min-height: 28px;
+  padding: 3px 8px;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+}
+.filter-menu__option:hover { background: var(--hover); }
+.filter-menu__option input { flex-shrink: 0; width: 15px; height: 15px; margin: 0; accent-color: var(--accent); cursor: pointer; }
+.filter-menu__option--all { margin-bottom: 2px; border-bottom: 1px solid var(--border-subtle); border-radius: var(--radius-sm) var(--radius-sm) 0 0; font-weight: 500; }
+.filter-menu__value { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.filter-menu__option.is-blank .filter-menu__value { color: var(--text-3); font-style: italic; }
+.filter-menu__count { flex-shrink: 0; color: var(--text-3); font-size: 12px; font-variant-numeric: tabular-nums; }
+.filter-menu__note { display: flex; align-items: center; gap: 6px; margin: 0; color: var(--text-3); font-size: 12px; line-height: 1.4; }
+.filter-menu__note--error { color: var(--danger-text); }
+
+.filter-menu__range { display: grid; grid-template-columns: auto 1fr; align-items: center; gap: 8px 10px; }
+.filter-menu__range label { color: var(--text-2); font-size: 12.5px; font-weight: 500; }
+.filter-menu__range .input { height: 32px; }
+
+.filter-menu__footer {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  padding: 8px 10px;
+  border-top: 1px solid var(--border);
+  background: var(--surface-2);
+}
+.filter-menu__clear { margin-right: auto; color: var(--danger-text); }
+
+/* ── Filter bar (order-line filters, hidden columns, active filters) ───────── */
+.filter-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 18px; margin-top: -4px; }
+.filter-bar__group { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
+.filter-bar__label { margin-right: 2px; color: var(--text-3); font-size: 12px; font-weight: 500; white-space: nowrap; }
+
+.filter-chip {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  height: 28px;
+  border: 1px dashed var(--border-strong);
+  border-radius: var(--radius-full);
+  background: var(--surface);
+  color: var(--text-2);
+  font-size: 12.5px;
+}
+.filter-chip.is-active { border-style: solid; border-color: transparent; background: var(--accent-soft); color: var(--accent-text); }
+.filter-chip__main {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  height: 100%;
+  padding: 0 10px;
+  border: 0;
+  border-radius: inherit;
+  background: none;
+  color: inherit;
+  font: inherit;
+}
+.filter-chip:not(.is-active) .filter-chip__main:hover { color: var(--text); }
+.filter-chip.is-active .filter-chip__main { padding-right: 4px; }
+.filter-chip__text { min-width: 0; max-width: 280px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.filter-chip__text strong { font-weight: 600; }
+.filter-chip__remove {
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  width: 22px;
+  height: 22px;
+  margin-right: 3px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: none;
+  color: inherit;
+}
+.filter-chip__remove:hover { background: var(--hover); }
+
 .data-table > tbody > tr { background: var(--surface); }
 .data-table > tbody > tr.row { transition: background var(--dur-fast); }
 .row.is-clickable { cursor: pointer; }
@@ -841,6 +1006,10 @@ th.num .th-btn__icon { left: auto; right: calc(100% - 4px); }
   .input { height: 40px; }
   .search__hint { display: none; }
   .search input { padding-right: 52px; }
+  .th-filter { width: 28px; height: 28px; opacity: 1; }
+  .filter-chip { height: 36px; }
+  .filter-menu__option { min-height: 40px; }
+  .filter-menu__search .input, .filter-menu__range .input { height: 40px; }
 }
 
 /* ── Tablet and phone: sidebar becomes a slide-in drawer ───────────────────── */
