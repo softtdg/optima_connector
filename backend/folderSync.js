@@ -1,6 +1,7 @@
 'use strict';
 
 const fs = require('fs');
+const path = require('path');
 const db = require('./db');
 const { importFeed, loadConfig, feedPaths } = require('./scripts/import-files');
 
@@ -40,7 +41,11 @@ function resolveFeed() {
   if (!directory) throw new Error('Set "directory" in backend/import.config.json');
   if (!fs.existsSync(directory)) throw new Error(`Folder not found: ${directory}`);
   const paths = feedPaths(cfg);
-  const missing = Object.values(paths).filter(filePath => !fs.existsSync(filePath)).map(fileName);
+  // Files outside the import folder (e.g. the inventory listing) are shown with their full path.
+  const inFolder = filePath => path.dirname(filePath) === path.resolve(directory);
+  const missing = Object.values(paths)
+    .filter(filePath => !fs.existsSync(filePath))
+    .map(filePath => (inFolder(filePath) ? fileName(filePath) : filePath));
   if (missing.length) throw new Error(`Missing in ${directory}: ${missing.join(', ')}`);
   return { directory, paths };
 }

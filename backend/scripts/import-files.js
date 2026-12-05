@@ -1,8 +1,8 @@
 'use strict';
 
-// Load the three Optima exports from the folder in import.config.json.
-// Inventory comes from the XLS item list, sales orders from SO_Report.csv,
-// purchase orders from purchase order.csv.
+// Load the three files listed in import.config.json.
+// Inventory comes from the hand-kept rack listing (COMPLETE INVENTORY LISTING.xlsx),
+// sales orders from the Optima SO_Report.csv, purchase orders from purchase order.csv.
 
 const fs   = require('fs');
 const path = require('path');
@@ -91,10 +91,21 @@ function readCsv(filePath) {
   });
 }
 
-function readSheet(filePath) {
+// The rack listing keeps its data on the "Rack" sheet, under a couple of title
+// rows; the header row is the one with "TDG Part Number". Each data row is one
+// part on one rack, so a part on several racks has several rows.
+function readRackListing(filePath) {
   const wb = XLSX.readFile(filePath);
-  const sheet = wb.Sheets[wb.SheetNames[0]];
-  return XLSX.utils.sheet_to_json(sheet, { defval: '', raw: false });
+  const sheetName = wb.SheetNames.find(name => name.trim().toLowerCase() === 'rack') || wb.SheetNames[0];
+  const rows = XLSX.utils.sheet_to_json(wb.Sheets[sheetName], { header: 1, defval: '', raw: true });
+  const headerIdx = rows.findIndex(r => r.some(v => clean(v).toLowerCase() === 'tdg part number'));
+  if (headerIdx < 0) throw new Error(`No "TDG Part Number" header on sheet "${sheetName}" of ${filePath}`);
+  const header = rows[headerIdx].map(clean);
+  return rows.slice(headerIdx + 1).map(r => {
+    const row = {};
+    header.forEach((name, i) => { if (name) row[name] = r[i]; });
+    return row;
+  });
 }
 
 function groupBy(rows, field) {
@@ -108,86 +119,104 @@ function groupBy(rows, field) {
   return map;
 }
 
-function rackShelfLocation(rack, shelf) {
-  const rackValue = blankish(rack);
-  const shelfValue = blankish(shelf);
-  if (!rackValue || !shelfValue) return null;
-  return `${rackValue}-${shelfValue}`;
+// Rack quantities are typed by hand: 47, "47 NOK" (rejected stock), "2x0.5"
+// (two half kits = 1), "6 R", "3m", "1 rolka", "3 z 9" (3 of 9).
+function rackQty(value) {
+  if (typeof value === 'number') return { qty: Number.isFinite(value) ? value : 0, nok: false };
+  const s = clean(value);
+  const nok = /\bnok\b/i.test(s);
+  const times = s.match(/(\d+(?:[.,]\d+)?)\s*x\s*(\d+(?:[.,]\d+)?)/i);
+  if (times) return { qty: round2(num(times[1]) * num(times[2])), nok };
+  const lead = s.match(/\d+(?:[.,]\d+)?/);
+  return { qty: lead ? num(lead[0]) : 0, nok };
 }
 
-function categoryFromGroup(value) {
-  const parts = clean(value).split('\\').map(s => s.trim()).filter(Boolean);
-  const last = parts[parts.length - 1] || '';
-  if (!last || last.toUpperCase() === 'CATEGORIES') return '';
-  return last;
-}
+const byRack = (a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' });
 
-function buildInventory(itemRows, resourceRows) {
-  const resourcesByCode = new Map();
-  for (const row of resourceRows) {
-    const code = blankish(col(row, 'TDG Part Number')).toUpperCase();
-    if (!code) continue;
-    if (!resourcesByCode.has(code)) resourcesByCode.set(code, []);
-    resourcesByCode.get(code).push(row);
+// Remaining qty on open order lines, per part number in `known`.
+function openQtyByPart(orders, partsOf, known) {
+  const totals = new Map();
+  for (const order of orders) {
+    if (order.status !== 'open') continue;
+    for (const line of order.lines) {
+      if (!(line.backordered > 0)) continue;
+      const part = partsOf(line).map(p => clean(p).toUpperCase()).find(p => known.has(p));
+      if (part) totals.set(part, round2((totals.get(part) || 0) + line.backordered));
+    }
   }
+  return totals;
+}
+
+// One item per TDG Part Number, with each rack it sits on as a site. NOK
+// (rejected) stock is listed as its own "<rack> (NOK)" site but is left out of
+// qty on hand. The listing has no order figures, so On SO / On PO come from the
+// open sales and purchase order lines; it has no reorder points.
+function buildInventory(rackRows, { salesOrders = [], purchaseOrders = [] } = {}) {
+  const parts = new Map();
+  let skipped = 0;
+
+  for (const row of rackRows) {
+    const code = blankish(col(row, 'TDG Part Number'));
+    if (!code) {
+      if (blankish(col(row, 'Description')) || blankish(col(row, 'Quantity'))) skipped++;
+      continue;
+    }
+    const key = code.toUpperCase();
+    let part = parts.get(key);
+    if (!part) {
+      part = { code, description: '', uom: '', partNo: '', cost: 0, qty: 0, sites: new Map() };
+      parts.set(key, part);
+    }
+    part.description ||= blankish(col(row, 'Description'));
+    part.uom ||= blankish(col(row, 'U/M')).toUpperCase();
+    part.partNo ||= blankish(col(row, 'Vendor Part'));
+    part.cost ||= num(col(row, 'U/PRC'));
+
+    const { qty, nok } = rackQty(col(row, 'Quantity'));
+    if (qty <= 0) continue;
+    if (!nok) part.qty = round2(part.qty + qty);
+    const rack = blankish(col(row, 'RACK#')) || blankish(col(row, 'Location'));
+    if (!rack) continue;
+    const siteName = nok ? `${rack} (NOK)` : rack;
+    part.sites.set(siteName, round2((part.sites.get(siteName) || 0) + qty));
+  }
+
+  const known = new Set(parts.keys());
+  const onSO = openQtyByPart(salesOrders, l => [l.tdgItemNo, l.item], known);
+  const onPO = openQtyByPart(purchaseOrders, l => [l.item], known);
 
   const inventory = [];
   const siteData = {};
-
-  for (const row of itemRows) {
-    const code = blankish(col(row, 'Code'));
-    if (!code) continue;
-    const id = `file:inv:${code}`;
-    const resources = resourcesByCode.get(code.toUpperCase()) || [];
-    const sites = [];
-    const seen = new Map();
-    for (const bin of resources) {
-      const qty = num(col(bin, 'Quantity'));
-      if (qty <= 0) continue;
-      const siteName = [col(bin, 'Warehouse'), col(bin, 'Rack'), col(bin, 'Shelf')]
-        .map(blankish)
-        .filter(Boolean)
-        .join(' / ');
-      if (!siteName) continue;
-      const prev = seen.get(siteName) || 0;
-      seen.set(siteName, prev + qty);
-    }
-    for (const [siteName, qty] of seen) sites.push({ siteName, qty, qbSiteRef: null });
-
-    if (sites.length === 0) {
-      const rack = blankish(col(row, 'RACK (Atrybut)'));
-      const shelf = blankish(col(row, 'SHELF (Atrybut)'));
-      const siteName = [rack, shelf].filter(Boolean).join(' / ');
-      const qty = num(col(row, 'Quantity'));
-      if (siteName && qty > 0) sites.push({ siteName, qty, qbSiteRef: null });
-    }
-
-    const group = resources.length ? categoryFromGroup(col(resources[0], 'Group')) : '';
+  for (const [key, part] of parts) {
+    const id = `file:inv:${part.code}`;
+    const sites = [...part.sites]
+      .map(([siteName, qty]) => ({ siteName, qty, qbSiteRef: null }))
+      .sort((a, b) => a.siteName.endsWith('(NOK)') - b.siteName.endsWith('(NOK)') || byRack(a.siteName, b.siteName));
+    const goodRacks = sites.filter(s => !s.siteName.endsWith('(NOK)')).map(s => s.siteName);
     inventory.push({
       id,
-      name: code,
-      description: blankish(col(row, 'Name')),
-      partNo: blankish(col(row, 'Reference Code')) || blankish(col(row, 'SKU')) || null,
-      uom: blankish(col(row, 'UOM')) || (resources.length ? blankish(col(resources[0], 'U/M')) : null),
-      category: blankish(col(row, 'Type')) || group || null,
+      name: part.code,
+      description: part.description,
+      partNo: part.partNo || null,
+      uom: part.uom || null,
+      category: null,
       salesPrice: null,
-      cost: num(col(row, 'Price')),
-      // Optima's Price-PLN: the cost converted to PLN, not an average cost.
-      // Kept in avgCost so the stored document shape does not change; the CSV
-      // export labels it "Cost (PLN)".
-      avgCost: num(col(row, 'Price-PLN')),
-      costCurrency: blankish(col(row, 'Currency')) || null,
-      qtyOnHand: num(col(row, 'Quantity')),
-      qtyOnOrder: num(col(row, 'Orders')),
-      qtyOnSO: num(col(row, 'Reservations')),
-      reorderPoint: num(col(row, 'Stock Level')),
-      location: rackShelfLocation(col(row, 'RACK (Atrybut)'), col(row, 'SHELF (Atrybut)')),
+      cost: part.cost,
+      // The sheet's title row says its prices are in euro
+      costCurrency: part.cost ? 'EUR' : null,
+      avgCost: 0,
+      qtyOnHand: part.qty,
+      qtyOnOrder: onPO.get(key) || 0,
+      qtyOnSO: onSO.get(key) || 0,
+      reorderPoint: 0,
+      location: goodRacks.join(',') || null,
       consumable: null,
       importedFrom: FILE_TAG,
     });
     if (sites.length) siteData[id] = sites;
   }
 
+  if (skipped) console.log(`[import] Skipped ${skipped} rack row(s) with no TDG Part Number`);
   return { inventory, siteData };
 }
 
@@ -311,12 +340,15 @@ function loadConfig() {
   return cfg;
 }
 
+// A file entry may be a bare name (read from cfg.directory) or an absolute
+// path, which path.resolve keeps as-is — e.g. the inventory listing lives on
+// a different drive from the order exports.
 function feedPaths(cfg) {
   const dir = cfg.directory || '';
   return {
-    inventory: path.join(dir, cfg.files.inventory),
-    salesOrders: path.join(dir, cfg.files.salesOrders),
-    purchaseOrders: path.join(dir, cfg.files.purchaseOrders),
+    inventory: path.resolve(dir, cfg.files.inventory),
+    salesOrders: path.resolve(dir, cfg.files.salesOrders),
+    purchaseOrders: path.resolve(dir, cfg.files.purchaseOrders),
   };
 }
 
@@ -325,9 +357,9 @@ async function importFeed(paths) {
     if (!fs.existsSync(filePath)) throw new Error(`${label} file not found: ${filePath}`);
   }
 
-  const { inventory, siteData } = buildInventory(readSheet(paths.inventory), []);
   const salesOrders = buildSalesOrders([], readCsv(paths.salesOrders));
   const purchaseOrders = buildPurchaseOrders(readCsv(paths.purchaseOrders));
+  const { inventory, siteData } = buildInventory(readRackListing(paths.inventory), { salesOrders, purchaseOrders });
   const openSo = salesOrders.filter(o => o.status === 'open').length;
   const openPo = purchaseOrders.filter(o => o.status === 'open').length;
   console.log(`[import] inventory ${inventory.length}, sales orders ${salesOrders.length} (${openSo} open), purchase orders ${purchaseOrders.length} (${openPo} open)`);
