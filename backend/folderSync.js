@@ -45,15 +45,30 @@ function resolveFeed() {
   const missing = Object.values(paths).filter(filePath => !fs.existsSync(filePath));
   const missingHere = missing.filter(inFolder).map(fileName);
   if (missingHere.length) throw new Error(`Missing in ${directory}: ${missingHere.join(', ')}`);
-  // A file kept elsewhere (the inventory listing): say whether the file is gone or
-  // its drive/share is out of reach. A mapped drive letter only exists for the
-  // Windows user who mapped it, so a server running as a service may not see it.
-  for (const filePath of missing) {
-    const root = path.parse(filePath).root;
-    if (!fs.existsSync(root)) throw new Error(`Cannot reach ${root.replace(/\\$/, '')} from the server: ${filePath}`);
-    throw new Error(`File not found: ${filePath}`);
-  }
+  if (missing.length) throw new Error(unreachableReason(missing[0]));
   return { directory, paths };
+}
+
+// Why a file kept outside the import folder (the inventory listing on the file
+// server) can't be read. A mapped drive letter only exists for the Windows user
+// who mapped it, and a service account may reach a share but not every folder on
+// it. Node reports a file in a folder the account may not open as "not found",
+// so walk up to the deepest folder that exists and try to list it.
+function unreachableReason(filePath) {
+  let dir = path.dirname(filePath);
+  let next = path.basename(filePath);
+  while (!fs.existsSync(dir)) {
+    const up = path.dirname(dir);
+    if (up === dir) return `Cannot reach ${dir.replace(/\\$/, '')} from the server: ${filePath}`;
+    next = path.basename(dir);
+    dir = up;
+  }
+  try {
+    fs.readdirSync(dir);
+  } catch (e) {
+    if (e.code === 'EPERM' || e.code === 'EACCES') return `No permission to open ${dir} from the server: ${filePath}`;
+  }
+  return `File not found: ${filePath} (no "${next}" in ${dir})`;
 }
 
 async function runImport() {
