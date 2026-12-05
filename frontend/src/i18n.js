@@ -212,6 +212,8 @@ const PL_SERVER = [
   [/^Set "directory" in (.+)$/, 'Ustaw "directory" w pliku $1'],
   [/^Folder not found: (.+)$/, 'Nie znaleziono folderu: $1'],
   [/^Missing in (.+?): (.+)$/, 'Brak plików w folderze $1: $2'],
+  [/^Cannot reach (.+?) from the server: (.+)$/, 'Serwer nie ma dostępu do $1: $2'],
+  [/^File not found: (.+)$/, 'Nie znaleziono pliku: $1'],
   [/^An update is already running$/, 'Aktualizacja już trwa'],
 ]
 

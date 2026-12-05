@@ -41,12 +41,18 @@ function resolveFeed() {
   if (!directory) throw new Error('Set "directory" in backend/import.config.json');
   if (!fs.existsSync(directory)) throw new Error(`Folder not found: ${directory}`);
   const paths = feedPaths(cfg);
-  // Files outside the import folder (e.g. the inventory listing) are shown with their full path.
   const inFolder = filePath => path.dirname(filePath) === path.resolve(directory);
-  const missing = Object.values(paths)
-    .filter(filePath => !fs.existsSync(filePath))
-    .map(filePath => (inFolder(filePath) ? fileName(filePath) : filePath));
-  if (missing.length) throw new Error(`Missing in ${directory}: ${missing.join(', ')}`);
+  const missing = Object.values(paths).filter(filePath => !fs.existsSync(filePath));
+  const missingHere = missing.filter(inFolder).map(fileName);
+  if (missingHere.length) throw new Error(`Missing in ${directory}: ${missingHere.join(', ')}`);
+  // A file kept elsewhere (the inventory listing): say whether the file is gone or
+  // its drive/share is out of reach. A mapped drive letter only exists for the
+  // Windows user who mapped it, so a server running as a service may not see it.
+  for (const filePath of missing) {
+    const root = path.parse(filePath).root;
+    if (!fs.existsSync(root)) throw new Error(`Cannot reach ${root.replace(/\\$/, '')} from the server: ${filePath}`);
+    throw new Error(`File not found: ${filePath}`);
+  }
   return { directory, paths };
 }
 

@@ -2,7 +2,7 @@
   "directory": "D:\\qbs connector\\optima\\import files",
   "hour": 23,
   "files": {
-    "inventory": "U:\\TDG - POLAND\\50 - INVENTORY\\COMPLETE INVENTORY LISTING.xlsx",
+    "inventory": "\\\\FS-2K19\\Company\\TDG - POLAND\\50 - INVENTORY\\COMPLETE INVENTORY LISTING.xlsx",
     "salesOrders": "SO_Report.csv",
     "purchaseOrders": "purchase order.csv"
   }
