@@ -63,12 +63,18 @@ function unreachableReason(filePath) {
     next = path.basename(dir);
     dir = up;
   }
-  try {
-    fs.readdirSync(dir);
-  } catch (e) {
-    if (e.code === 'EPERM' || e.code === 'EACCES') return `No permission to open ${dir} from the server: ${filePath}`;
+  const denied = target => {
+    try { fs.readdirSync(target); return false; } catch (e) { return e.code === 'EPERM' || e.code === 'EACCES'; }
+  };
+  if (denied(dir)) return `No permission to open ${dir} from the server: ${filePath}`;
+  // Over a network share, opening a folder the account may not enter fails with
+  // UNKNOWN (or EPERM/EACCES), while a name that isn't there gives ENOENT.
+  try { fs.statSync(path.join(dir, next)); } catch (e) {
+    if (e.code !== 'ENOENT') return `No permission to open ${path.join(dir, next)} from the server: ${filePath}`;
   }
-  return `File not found: ${filePath} (no "${next}" in ${dir})`;
+  // The file server hides a folder from an account that may not open it, so
+  // "not there" can also mean the server's Windows account has no access.
+  return `File not found: ${filePath} (the server cannot see "${next}" in ${dir}: it is missing, or the server's Windows account has no access to it)`;
 }
 
 async function runImport() {
