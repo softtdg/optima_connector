@@ -70,42 +70,42 @@ async function saveAll({ inventory, assemblies = [], siteData = {}, salesOrders,
   const hasSiteData = Object.keys(siteData).length > 0;
 
 
-  // category (always) and sites (on inventory-only syncs) are not present in QB's
-  // response — preserve whatever is already in the DB for each item
+  // Item details the new data leaves empty (null or '') keep the value already
+  // saved for the item, e.g. a category or cost that an earlier file had and the
+  // current one doesn't; only the details that are filled in are updated. Stock
+  // (qty on hand, racks) and order figures always update: 0 there is real data.
+  // costCurrency is also re-derived from PO history (updateInventoryCostCurrency).
+  const KEEP_IF_EMPTY = ['description', 'partNo', 'uom', 'category', 'costCurrency',
+    'salesPrice', 'cost', 'avgCost', 'reorderPoint', 'consumable'];
   const existingDocs = await db.collection(INVENTORY_COLLECTION)
     .find({ _id: { $in: inventory.map(i => i.id) } })
-    .project({ _id: 1, sites: 1, category: 1, costCurrency: 1 })
+    .project({ _id: 1, sites: 1, ...Object.fromEntries(KEEP_IF_EMPTY.map(f => [f, 1])) })
     .toArray();
   const existingById = Object.fromEntries(existingDocs.map(e => [e._id, e]));
+  const filled = v => v != null && v !== '';
 
   const inventoryDocs = inventory.map(i => {
     const existing = existingById[i.id];
+    const keep = field => (filled(i[field]) ? i[field] : existing?.[field]);
     return enrichInventoryDoc({
       _id:          i.id,
       name:         s(i.name),
-      description:  s(i.description),
-      partNo:       s(i.partNo),
-      uom:          s(i.uom),
-      // A file import is the whole truth for its items: don't carry a category over
-      // from an earlier, different file (the old Optima export had item types).
-      category:     (i.category != null && i.category !== '') ? s(i.category)
-                      : i.importedFrom === 'file' ? null : (existing?.category ?? null),
-      // QuickBooks doesn't track currency on items at all — this is a derived best
-      // guess from the item's most recent PO (see updateInventoryCostCurrency below),
-      // refreshed after every full sync and otherwise preserved like category/sites.
-      // A file import may already know the currency, so an explicit value wins.
-      costCurrency: (i.costCurrency != null && i.costCurrency !== '') ? s(i.costCurrency) : (existing?.costCurrency ?? null),
-      salesPrice:   i.salesPrice == null ? null : n(i.salesPrice),
-      cost:         n(i.cost),
-      avgCost:      n(i.avgCost),
+      description:  s(keep('description')),
+      partNo:       s(keep('partNo')),
+      uom:          s(keep('uom')),
+      category:     s(keep('category')),
+      costCurrency: s(keep('costCurrency')),
+      salesPrice:   keep('salesPrice') == null ? null : n(keep('salesPrice')),
+      cost:         n(keep('cost')),
+      avgCost:      n(keep('avgCost')),
       qtyOnHand:    n(i.qtyOnHand),
       qtyOnOrder:   n(i.qtyOnOrder),
       qtyOnSO:      n(i.qtyOnSO),
-      reorderPoint: n(i.reorderPoint),
+      reorderPoint: n(keep('reorderPoint')),
       filename:     i.filename || SOURCE_FILENAME,
       fileType:     FILE_TYPE,
       fileName:     SOURCE_FILE_LABEL,
-      consumable:   i.consumable ?? null,
+      consumable:   keep('consumable') ?? null,
       location:     i.location || null,
       ...(i.importedFrom ? { importedFrom: i.importedFrom } : {}),
       sites:        (hasSiteData ? (siteData[i.id] || []) : (existing?.sites || []))
