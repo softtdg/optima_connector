@@ -2,8 +2,8 @@
   "directory": "D:\\qbs connector\\optima\\import files",
   "hour": 23,
   "files": {
-    "inventory": "inventory export.xls",
+    "inventory": "COMPLETE INVENTORY LISTING.xlsx",
     "salesOrders": "SO_Report.csv",
-    "purchaseOrders": "purchase order.csv"
+    "purchaseOrders": "Orders_By_Supplier.csv"
   }
 }
