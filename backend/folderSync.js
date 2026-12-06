@@ -1,7 +1,6 @@
 'use strict';
 
 const fs = require('fs');
-const path = require('path');
 const db = require('./db');
 const { importFeed, loadConfig, feedPaths } = require('./scripts/import-files');
 
@@ -41,40 +40,9 @@ function resolveFeed() {
   if (!directory) throw new Error('Set "directory" in backend/import.config.json');
   if (!fs.existsSync(directory)) throw new Error(`Folder not found: ${directory}`);
   const paths = feedPaths(cfg);
-  const inFolder = filePath => path.dirname(filePath) === path.resolve(directory);
-  const missing = Object.values(paths).filter(filePath => !fs.existsSync(filePath));
-  const missingHere = missing.filter(inFolder).map(fileName);
-  if (missingHere.length) throw new Error(`Missing in ${directory}: ${missingHere.join(', ')}`);
-  if (missing.length) throw new Error(unreachableReason(missing[0]));
+  const missing = Object.values(paths).filter(filePath => !fs.existsSync(filePath)).map(fileName);
+  if (missing.length) throw new Error(`Missing in ${directory}: ${missing.join(', ')}`);
   return { directory, paths };
-}
-
-// Why a file kept outside the import folder (the inventory listing on the file
-// server) can't be read. A mapped drive letter only exists for the Windows user
-// who mapped it, and a service account may reach a share but not every folder on
-// it. Node reports a file in a folder the account may not open as "not found",
-// so walk up to the deepest folder that exists and try to list it.
-function unreachableReason(filePath) {
-  let dir = path.dirname(filePath);
-  let next = path.basename(filePath);
-  while (!fs.existsSync(dir)) {
-    const up = path.dirname(dir);
-    if (up === dir) return `Cannot reach ${dir.replace(/\\$/, '')} from the server: ${filePath}`;
-    next = path.basename(dir);
-    dir = up;
-  }
-  const denied = target => {
-    try { fs.readdirSync(target); return false; } catch (e) { return e.code === 'EPERM' || e.code === 'EACCES'; }
-  };
-  if (denied(dir)) return `No permission to open ${dir} from the server: ${filePath}`;
-  // Over a network share, opening a folder the account may not enter fails with
-  // UNKNOWN (or EPERM/EACCES), while a name that isn't there gives ENOENT.
-  try { fs.statSync(path.join(dir, next)); } catch (e) {
-    if (e.code !== 'ENOENT') return `No permission to open ${path.join(dir, next)} from the server: ${filePath}`;
-  }
-  // The file server hides a folder from an account that may not open it, so
-  // "not there" can also mean the server's Windows account has no access.
-  return `File not found: ${filePath} (the server cannot see "${next}" in ${dir}: it is missing, or the server's Windows account has no access to it)`;
 }
 
 async function runImport() {

@@ -86,10 +86,7 @@ async function saveAll({ inventory, assemblies = [], siteData = {}, salesOrders,
       description:  s(i.description),
       partNo:       s(i.partNo),
       uom:          s(i.uom),
-      // A file import is the whole truth for its items: don't carry a category over
-      // from an earlier, different file (the old Optima export had item types).
-      category:     (i.category != null && i.category !== '') ? s(i.category)
-                      : i.importedFrom === 'file' ? null : (existing?.category ?? null),
+      category:     (i.category != null && i.category !== '') ? s(i.category) : (existing?.category ?? null),
       // QuickBooks doesn't track currency on items at all — this is a derived best
       // guess from the item's most recent PO (see updateInventoryCostCurrency below),
       // refreshed after every full sync and otherwise preserved like category/sites.
